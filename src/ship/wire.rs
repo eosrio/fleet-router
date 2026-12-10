@@ -291,6 +291,71 @@ fn decode_result_head(b: &[u8]) -> Result<ResultHead, DecodeError> {
     })
 }
 
+/// Byte span `[start..end)` of a decoded payload field inside a block result frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Span {
+    /// Borrow the payload bytes indexed by this span from `frame`.
+    pub fn slice(self, frame: &[u8]) -> &[u8] {
+        &frame[self.start..self.end]
+    }
+
+    /// Length of the payload in bytes.
+    pub const fn len(self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    /// Whether the payload is 0 bytes long.
+    pub const fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
+}
+
+/// Payload spans of the optional `bytes?` fields of a `get_blocks_result_v0/v1`.
+///
+/// Each `Some(span)` indexes the raw payload bytes (excluding the presence byte
+/// and varuint length prefix). A present 0-length field is `Some(Span { start, end })`
+/// with `start == end`, distinct from `None` (absent).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResultFields {
+    pub block: Option<Span>,
+    pub traces: Option<Span>,
+    pub deltas: Option<Span>,
+    /// Always `None` for a v0 result, which has no `finality_data`.
+    pub finality: Option<Span>,
+}
+
+impl ResultFields {
+    pub fn presence(&self) -> Presence {
+        Presence {
+            block: self.block.is_some(),
+            traces: self.traces.is_some(),
+            deltas: self.deltas.is_some(),
+            finality: self.finality.is_some(),
+        }
+    }
+
+    pub fn block_slice<'a>(&self, frame: &'a [u8]) -> Option<&'a [u8]> {
+        self.block.map(|s| s.slice(frame))
+    }
+
+    pub fn traces_slice<'a>(&self, frame: &'a [u8]) -> Option<&'a [u8]> {
+        self.traces.map(|s| s.slice(frame))
+    }
+
+    pub fn deltas_slice<'a>(&self, frame: &'a [u8]) -> Option<&'a [u8]> {
+        self.deltas.map(|s| s.slice(frame))
+    }
+
+    pub fn finality_slice<'a>(&self, frame: &'a [u8]) -> Option<&'a [u8]> {
+        self.finality.map(|s| s.slice(frame))
+    }
+}
+
 /// Which optional payload fields a block result carries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Presence {
@@ -301,27 +366,101 @@ pub struct Presence {
     pub finality: bool,
 }
 
-/// Walk the `bytes?` fields of a block result from `h.fields_at`.
+/// Walk the `bytes?` fields of a block result from `h.fields_at`, returning
+/// the exact payload spans inside `b`.
 ///
 /// `block` has a varuint32 length, because the node packs it with fc.
 /// `traces`, `deltas` and (v1 only) `finality_data` have varuint64 lengths,
-/// because the node writes them from its logs. A present field counts as
-/// present even when its length is 0. Each declared length must fit in the
-/// message; trailing bytes are ignored.
-pub fn result_presence(b: &[u8], h: &ResultHead) -> Result<Presence, DecodeError> {
+/// because the node writes them from its logs. A present field with 0 length
+/// returns `Some(Span { start, end })` with `start == end`. Each declared
+/// length must fit in the message; trailing bytes are ignored.
+pub fn result_fields(b: &[u8], h: &ResultHead) -> Result<ResultFields, DecodeError> {
     let mut r = Reader::new(b, h.fields_at);
-    let block = r.optional_bytes(LenWidth::U32)?;
-    let traces = r.optional_bytes(LenWidth::U64)?;
-    let deltas = r.optional_bytes(LenWidth::U64)?;
+    let block = r.optional_bytes_span(LenWidth::U32)?;
+    let traces = r.optional_bytes_span(LenWidth::U64)?;
+    let deltas = r.optional_bytes_span(LenWidth::U64)?;
     let finality = if h.v1 {
-        r.optional_bytes(LenWidth::U64)?
+        r.optional_bytes_span(LenWidth::U64)?
     } else {
-        false
+        None
     };
-    Ok(Presence {
+    Ok(ResultFields {
         block,
         traces,
         deltas,
+        finality,
+    })
+}
+
+/// Walk the `bytes?` fields of a block result from `h.fields_at`.
+///
+/// Thin wrapper over [`result_fields`] returning presence booleans only.
+pub fn result_presence(b: &[u8], h: &ResultHead) -> Result<Presence, DecodeError> {
+    result_fields(b, h).map(|f| f.presence())
+}
+
+/// A decoded `get_status_result_v0` or `get_status_result_v1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedStatus {
+    /// `false` for `get_status_result_v0` (index 0), `true` for `get_status_result_v1` (index 3).
+    pub v1: bool,
+    pub head: BlockPos,
+    pub lib: BlockPos,
+    pub trace: Range,
+    pub chain_state: Range,
+    /// Always `Some` for v1. `None` for v0 when the optional `chain_id`
+    /// binary extension is omitted (89-byte status frame).
+    pub chain_id: Option<[u8; 32]>,
+    /// Present only for v1.
+    pub finality: Option<Range>,
+}
+
+/// Decode a `get_status_result_v0` (index 0) or `get_status_result_v1` (index 3).
+///
+/// For v0, `chain_id` is an optional 32-byte binary extension: a frame that
+/// ends immediately after `chain_state_end_block` (89 bytes) decodes with
+/// `chain_id: None`, whereas 1..31 remaining bytes return [`DecodeError::Truncated`].
+/// For v1, `chain_id` and both finality-data bounds are required (129 bytes).
+/// Trailing bytes after the last decoded field are ignored.
+pub fn decode_status(b: &[u8]) -> Result<DecodedStatus, DecodeError> {
+    if b.is_empty() {
+        return Err(DecodeError::Empty);
+    }
+    let mut r = Reader::new(b, 0);
+    let v1 = match r.u8()? {
+        RES_STATUS_V0 => false,
+        RES_STATUS_V1 => true,
+        other => return Err(DecodeError::UnknownVariant(u32::from(other))),
+    };
+    let head = r.block_pos()?;
+    let lib = r.block_pos()?;
+    let trace = Range {
+        begin: r.u32()?,
+        end: r.u32()?,
+    };
+    let chain_state = Range {
+        begin: r.u32()?,
+        end: r.u32()?,
+    };
+    let (chain_id, finality) = if v1 {
+        let chain_id = r.array::<32>()?;
+        let finality = Range {
+            begin: r.u32()?,
+            end: r.u32()?,
+        };
+        (Some(chain_id), Some(finality))
+    } else if r.remaining() == 0 {
+        (None, None)
+    } else {
+        (Some(r.array::<32>()?), None)
+    };
+    Ok(DecodedStatus {
+        v1,
+        head,
+        lib,
+        trace,
+        chain_state,
+        chain_id,
         finality,
     })
 }
@@ -523,19 +662,23 @@ impl<'a> Reader<'a> {
         Ok(value | (u64::from(last) << 63))
     }
 
-    /// `bytes?`: a presence byte, then a length and that many bytes, which
-    /// are skipped. Returns whether the field is present.
-    fn optional_bytes(&mut self, width: LenWidth) -> Result<bool, DecodeError> {
+    /// `bytes?`: a presence byte, then a length and that many payload bytes.
+    /// Returns the exact payload span inside `self.buf`.
+    fn optional_bytes_span(&mut self, width: LenWidth) -> Result<Option<Span>, DecodeError> {
         if !self.bool()? {
-            return Ok(false);
+            return Ok(None);
         }
         let len = match width {
             LenWidth::U32 => u64::from(self.varuint32()?),
             LenWidth::U64 => self.varuint64()?,
         };
         let len = usize::try_from(len).map_err(|_| DecodeError::Truncated)?;
+        let start = self.pos;
         self.take(len)?;
-        Ok(true)
+        Ok(Some(Span {
+            start,
+            end: self.pos,
+        }))
     }
 }
 
@@ -1628,5 +1771,246 @@ mod tests {
         assert_eq!(read_head_lib(&short), None);
         assert_eq!(read_head_lib(&[]), None);
         assert!(read_head_lib(&[1u8; 73]).is_some());
+    }
+
+    #[test]
+    fn result_fields_round_trips_all_presence_combos_and_varuint_boundaries() {
+        use mock_ship::protocol::{encode_blocks_result, BlockFields};
+
+        let pair = |p: BlockPos| (p.num, p.id);
+        // Exercise 1-byte/2-byte/3-byte varuint boundaries plus empty vs absent.
+        let lengths = [0usize, 1, 127, 128, 16_383, 16_384];
+        for v1 in [false, true] {
+            for mask in 0u8..16 {
+                let has_block = (mask & 1) != 0;
+                let has_traces = (mask & 2) != 0;
+                let has_deltas = (mask & 4) != 0;
+                let has_finality = v1 && (mask & 8) != 0;
+                for &len in &lengths {
+                    let b_buf: Vec<u8> =
+                        (0..len).map(|i| (i.wrapping_mul(3) ^ 0x11) as u8).collect();
+                    let t_buf: Vec<u8> =
+                        (0..len).map(|i| (i.wrapping_mul(5) ^ 0x22) as u8).collect();
+                    let d_buf: Vec<u8> =
+                        (0..len).map(|i| (i.wrapping_mul(7) ^ 0x33) as u8).collect();
+                    let f_buf: Vec<u8> = (0..len)
+                        .map(|i| (i.wrapping_mul(11) ^ 0x44) as u8)
+                        .collect();
+
+                    let frame = encode_blocks_result(&BlockFields {
+                        v1,
+                        head: pair(pos(500)),
+                        lib: pair(pos(490)),
+                        this_block: Some(pair(pos(480))),
+                        prev_block: Some(pair(pos(479))),
+                        block: has_block.then_some(&b_buf[..]),
+                        traces: has_traces.then_some(&t_buf[..]),
+                        deltas: has_deltas.then_some(&d_buf[..]),
+                        finality: has_finality.then_some(&f_buf[..]),
+                    });
+                    let UpstreamMsg::Blocks(h) = classify_upstream(&frame) else {
+                        panic!("expected block result");
+                    };
+                    let fields = result_fields(&frame, &h).expect("decode fields");
+                    assert_eq!(fields.block_slice(&frame), has_block.then_some(&b_buf[..]));
+                    assert_eq!(
+                        fields.traces_slice(&frame),
+                        has_traces.then_some(&t_buf[..])
+                    );
+                    assert_eq!(
+                        fields.deltas_slice(&frame),
+                        has_deltas.then_some(&d_buf[..])
+                    );
+                    assert_eq!(
+                        fields.finality_slice(&frame),
+                        has_finality.then_some(&f_buf[..])
+                    );
+                    assert_eq!(
+                        fields.presence(),
+                        Presence {
+                            block: has_block,
+                            traces: has_traces,
+                            deltas: has_deltas,
+                            finality: has_finality,
+                        }
+                    );
+                    assert_eq!(
+                        result_presence(&frame, &h).expect("presence"),
+                        fields.presence()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn result_fields_rejects_truncation_and_hostile_lengths_without_panic() {
+        use mock_ship::protocol::{encode_blocks_result, BlockFields};
+
+        let pair = |p: BlockPos| (p.num, p.id);
+        let frame = encode_blocks_result(&BlockFields {
+            v1: true,
+            head: pair(pos(200)),
+            lib: pair(pos(190)),
+            this_block: Some(pair(pos(180))),
+            prev_block: Some(pair(pos(179))),
+            block: Some(&[0xAA; 130]),
+            traces: Some(&[0xBB; 130]),
+            deltas: Some(&[0xCC; 130]),
+            finality: Some(&[0xDD; 64]),
+        });
+        let UpstreamMsg::Blocks(h) = classify_upstream(&frame) else {
+            panic!("expected block result");
+        };
+        // Every proper prefix starting at fields_at must return Err.
+        for cut in h.fields_at..frame.len() {
+            assert!(
+                result_fields(&frame[..cut], &h).is_err(),
+                "expected Err for prefix len {cut} (full {})",
+                frame.len()
+            );
+        }
+
+        // Hostile varuint lengths: u32::MAX on block, u64::MAX on traces, overlong varint, bad bool.
+        let mut hostile_block_len = frame[..h.fields_at].to_vec();
+        hostile_block_len.extend_from_slice(&[1, 0xff, 0xff, 0xff, 0xff, 0x0f]);
+        assert_eq!(
+            result_fields(&hostile_block_len, &h),
+            Err(DecodeError::Truncated)
+        );
+
+        let mut bad_block_varint = frame[..h.fields_at].to_vec();
+        bad_block_varint.extend_from_slice(&[1, 0xff, 0xff, 0xff, 0xff, 0x10]);
+        assert_eq!(
+            result_fields(&bad_block_varint, &h),
+            Err(DecodeError::BadVarint)
+        );
+
+        let mut hostile_traces_len = frame[..h.fields_at].to_vec();
+        hostile_traces_len.extend_from_slice(&[
+            0, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+        ]);
+        assert_eq!(
+            result_fields(&hostile_traces_len, &h),
+            Err(DecodeError::Truncated)
+        );
+
+        let mut bad_traces_varint = frame[..h.fields_at].to_vec();
+        bad_traces_varint.extend_from_slice(&[
+            0, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02,
+        ]);
+        assert_eq!(
+            result_fields(&bad_traces_varint, &h),
+            Err(DecodeError::BadVarint)
+        );
+
+        let mut bad_bool = frame[..h.fields_at].to_vec();
+        bad_bool.push(2);
+        assert_eq!(result_fields(&bad_bool, &h), Err(DecodeError::BadBool(2)));
+    }
+
+    #[test]
+    fn decode_status_round_trips_and_validates_boundaries() {
+        let body = StatusBody {
+            head: pos(12_345),
+            lib: pos(12_300),
+            trace: Range {
+                begin: 10,
+                end: 12_346,
+            },
+            chain_state: Range {
+                begin: 5,
+                end: 12_345,
+            },
+            finality: Range {
+                begin: 100,
+                end: 12_346,
+            },
+            chain_id: [0x5A; 32],
+        };
+
+        // Full v0 and v1 round-trip.
+        let v0 = encode_status(false, &body);
+        let d0 = decode_status(&v0).expect("decode v0");
+        assert!(!d0.v1);
+        assert_eq!(d0.head, body.head);
+        assert_eq!(d0.lib, body.lib);
+        assert_eq!(d0.trace, body.trace);
+        assert_eq!(d0.chain_state, body.chain_state);
+        assert_eq!(d0.chain_id, Some(body.chain_id));
+        assert_eq!(d0.finality, None);
+
+        let v1 = encode_status(true, &body);
+        let d1 = decode_status(&v1).expect("decode v1");
+        assert!(d1.v1);
+        assert_eq!(d1.head, body.head);
+        assert_eq!(d1.lib, body.lib);
+        assert_eq!(d1.trace, body.trace);
+        assert_eq!(d1.chain_state, body.chain_state);
+        assert_eq!(d1.chain_id, Some(body.chain_id));
+        assert_eq!(d1.finality, Some(body.finality));
+
+        // v0 without optional chain_id extension (89 bytes) succeeds with chain_id: None.
+        let v0_no_chain_id = &v0[..STATUS_V0_MIN_LEN];
+        let d0_old = decode_status(v0_no_chain_id).expect("v0 without chain_id");
+        assert_eq!(d0_old.chain_id, None);
+        assert_eq!(d0_old.head, body.head);
+
+        // Partial chain_id (90..120 bytes) is rejected as Truncated.
+        for cut in (STATUS_V0_MIN_LEN + 1)..STATUS_V0_LEN {
+            assert_eq!(
+                decode_status(&v0[..cut]),
+                Err(DecodeError::Truncated),
+                "v0 partial chain_id len {cut}"
+            );
+        }
+        // Any shorter v0 or v1 prefix is rejected.
+        for cut in 1..STATUS_V0_MIN_LEN {
+            assert_eq!(decode_status(&v0[..cut]), Err(DecodeError::Truncated));
+        }
+        for cut in 1..STATUS_V1_LEN {
+            assert_eq!(decode_status(&v1[..cut]), Err(DecodeError::Truncated));
+        }
+
+        // Trailing bytes are ignored on both v0 and v1.
+        let mut v0_trail = v0.clone();
+        v0_trail.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(decode_status(&v0_trail), Ok(d0));
+        let mut v1_trail = v1.clone();
+        v1_trail.extend_from_slice(&[0xDE, 0xAD]);
+        assert_eq!(decode_status(&v1_trail), Ok(d1));
+
+        // Empty and non-status variants.
+        assert_eq!(decode_status(&[]), Err(DecodeError::Empty));
+        assert_eq!(decode_status(&[1]), Err(DecodeError::UnknownVariant(1)));
+        assert_eq!(decode_status(&[2]), Err(DecodeError::UnknownVariant(2)));
+        assert_eq!(decode_status(&[99]), Err(DecodeError::UnknownVariant(99)));
+    }
+
+    #[test]
+    fn result_fields_and_decode_status_never_panic_on_arbitrary_input() {
+        let mut state: u64 = 0x5EED_F1EE_7000_0001;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..4_000 {
+            let len = (next() as usize) % 256;
+            let mut buf = Vec::with_capacity(len);
+            for _ in 0..len {
+                buf.push(next() as u8);
+            }
+            let _ = decode_status(&buf);
+            if let UpstreamMsg::Blocks(h) = classify_upstream(&buf) {
+                if let Ok(fields) = result_fields(&buf, &h) {
+                    let _ = fields.block_slice(&buf);
+                    let _ = fields.traces_slice(&buf);
+                    let _ = fields.deltas_slice(&buf);
+                    let _ = fields.finality_slice(&buf);
+                }
+            }
+        }
     }
 }

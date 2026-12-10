@@ -44,12 +44,14 @@ mod api;
 mod chain_api;
 mod config_sample;
 mod fleet;
+#[cfg(test)]
 mod functions;
 mod health;
 mod http;
 mod models;
 mod runtime;
 mod session;
+mod shadow;
 mod ship;
 mod tasks;
 mod telemetry;
@@ -57,6 +59,7 @@ mod telemetry;
 mod test_log;
 mod tls;
 mod ws_fast;
+#[cfg(test)]
 mod zcd;
 
 #[tokio::main]

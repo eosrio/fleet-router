@@ -96,6 +96,17 @@ pub enum Observed {
     },
 }
 
+/// Which field of a SHiP block result to tamper with for shadow comparator tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TamperField {
+    ThisBlock,
+    PrevBlock,
+    Block,
+    Traces,
+    Deltas,
+    Finality,
+}
+
 /// Configuration for a mock SHiP server instance.
 #[derive(Debug, Clone)]
 pub struct MockShipConfig {
@@ -189,6 +200,11 @@ pub struct MockShipConfig {
     /// Omit the 32-byte `chain_id` binary extension from `get_status_result_v0`
     /// replies (models pre-extension EOSIO 2.0 / FIO SHiP nodes).
     pub omit_chain_id: bool,
+    /// Fault: when serving block `block_num`, XOR one byte of the chosen field at `offset`.
+    pub tamper_at_block: Option<(u32, TamperField, usize)>,
+    /// Optional byte length override for `finality_data` payloads on v1 results.
+    /// When `None`, uses `block_data_size.max(4)` in Spring fidelity.
+    pub finality_data_size: Option<usize>,
 }
 
 /// How the mock treats `get_status` requests. Used to exercise monitor limits.
@@ -243,6 +259,8 @@ impl Default for MockShipConfig {
             throttle_bytes_per_sec: None,
             no_block_log: false,
             omit_chain_id: false,
+            tamper_at_block: None,
+            finality_data_size: None,
         }
     }
 }
@@ -373,12 +391,9 @@ fn serve_blocks(config: &MockShipConfig, start_block_num: u32, fetch_finality_da
             config.finality_data_begin_block, config.finality_data_end_block
         );
     }
-    if config.trace_end_block > 0
-        && (start_block_num < config.trace_begin_block || start_block_num >= config.trace_end_block)
-    {
-        return false;
-    }
-    true
+    !(config.trace_end_block > 0
+        && (start_block_num < config.trace_begin_block
+            || start_block_num >= config.trace_end_block))
 }
 
 /// State every session of one server shares.
@@ -720,22 +735,54 @@ async fn legacy_session<S>(
                                 generate_fake_data(num.wrapping_add(offset), config.block_data_size)
                             })
                         };
-                        let block_data = payload(0, fetch_block);
-                        let traces_data = payload(
+                        let mut block_data = payload(0, fetch_block);
+                        let mut traces_data = payload(
                             1000,
                             fetch_traces && config.omit_traces_at_block != Some(num),
                         );
-                        let deltas_data = payload(2000, fetch_deltas);
+                        let mut deltas_data = payload(2000, fetch_deltas);
 
                         let head = clock.head();
                         let lib = clock.lib();
                         let prev = num.saturating_sub(1);
+                        let mut this_id = clock.id(num);
+                        let mut prev_id = clock.id(prev);
+                        if let Some((at, field, offset)) = config.tamper_at_block {
+                            if at == num {
+                                match field {
+                                    TamperField::ThisBlock => this_id[offset % 32] ^= 0x01,
+                                    TamperField::PrevBlock => prev_id[offset % 32] ^= 0x01,
+                                    TamperField::Block => {
+                                        if let Some(buf) = block_data.as_mut() {
+                                            if offset < buf.len() {
+                                                buf[offset] ^= 0x01;
+                                            }
+                                        }
+                                    }
+                                    TamperField::Traces => {
+                                        if let Some(buf) = traces_data.as_mut() {
+                                            if offset < buf.len() {
+                                                buf[offset] ^= 0x01;
+                                            }
+                                        }
+                                    }
+                                    TamperField::Deltas => {
+                                        if let Some(buf) = deltas_data.as_mut() {
+                                            if offset < buf.len() {
+                                                buf[offset] ^= 0x01;
+                                            }
+                                        }
+                                    }
+                                    TamperField::Finality => {}
+                                }
+                            }
+                        }
                         let result = encode_blocks_result(&BlockFields {
                             v1: false,
                             head: (head, clock.id(head)),
                             lib: (lib, clock.id(lib)),
-                            this_block: (!idless).then(|| (num, clock.id(num))),
-                            prev_block: (!idless).then(|| (prev, clock.id(prev))),
+                            this_block: (!idless).then_some((num, this_id)),
+                            prev_block: (!idless).then_some((prev, prev_id)),
                             block: block_data.as_deref(),
                             traces: traces_data.as_deref(),
                             deltas: deltas_data.as_deref(),
@@ -1296,28 +1343,70 @@ impl<'a> SpringSession<'a> {
         let payload = |offset: u32, wanted: bool| {
             (known && wanted).then(|| generate_fake_data(num.wrapping_add(offset), size))
         };
-        let block = payload(0, current.fetch_block && !config.no_block_log);
-        let traces = payload(
+        let mut block = payload(0, current.fetch_block && !config.no_block_log);
+        let mut traces = payload(
             1000,
             current.fetch_traces
                 && contains(ranges.trace, num)
                 && config.omit_traces_at_block != Some(num),
         );
-        let deltas = payload(
+        let mut deltas = payload(
             2000,
             current.fetch_deltas && contains(ranges.chain_state, num),
         );
-        let finality = payload(
-            3000,
-            current.v1 && current.fetch_finality_data && contains(ranges.finality, num),
-        );
+        let finality_size = config.finality_data_size.unwrap_or(size);
+        let mut finality =
+            (known && current.v1 && current.fetch_finality_data && contains(ranges.finality, num))
+                .then(|| generate_fake_data(num.wrapping_add(3000), finality_size));
+        let mut this_id = clock.id(num);
+        let mut prev_id = if num > 1 {
+            clock.id(num - 1)
+        } else {
+            [0u8; 32]
+        };
+        if let Some((at, field, offset)) = config.tamper_at_block {
+            if at == num {
+                match field {
+                    TamperField::ThisBlock => this_id[offset % 32] ^= 0x01,
+                    TamperField::PrevBlock => prev_id[offset % 32] ^= 0x01,
+                    TamperField::Block => {
+                        if let Some(buf) = block.as_mut() {
+                            if offset < buf.len() {
+                                buf[offset] ^= 0x01;
+                            }
+                        }
+                    }
+                    TamperField::Traces => {
+                        if let Some(buf) = traces.as_mut() {
+                            if offset < buf.len() {
+                                buf[offset] ^= 0x01;
+                            }
+                        }
+                    }
+                    TamperField::Deltas => {
+                        if let Some(buf) = deltas.as_mut() {
+                            if offset < buf.len() {
+                                buf[offset] ^= 0x01;
+                            }
+                        }
+                    }
+                    TamperField::Finality => {
+                        if let Some(buf) = finality.as_mut() {
+                            if offset < buf.len() {
+                                buf[offset] ^= 0x01;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         encode_blocks_result(&BlockFields {
             v1: current.v1,
             head: (head, clock.id(head)),
             lib: (lib, clock.id(lib)),
-            this_block: known.then(|| (num, clock.id(num))),
+            this_block: known.then_some((num, this_id)),
             prev_block: (known && num > 1 && !(config.no_block_log && num == ranges.id_begin()))
-                .then(|| (num - 1, clock.id(num - 1))),
+                .then_some((num - 1, prev_id)),
             block: block.as_deref(),
             traces: traces.as_deref(),
             deltas: deltas.as_deref(),

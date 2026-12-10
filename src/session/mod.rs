@@ -63,7 +63,7 @@ mod status;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -185,6 +185,8 @@ pub struct ListenerCtx {
     /// Stitched: (upstream index, ABI fingerprint) pairs already warned as
     /// differing from the ABI clients were sent.
     abi_warned: Mutex<HashSet<(usize, u64)>>,
+    /// Optional per-listener shadow comparator (hot-swappable without restarting sessions).
+    shadow: RwLock<Option<Arc<crate::shadow::ShadowHandle>>>,
 }
 
 impl ListenerCtx {
@@ -231,7 +233,15 @@ impl ListenerCtx {
             next_session_id: AtomicU64::new(1),
             zero_chain_id_warned: AtomicBool::new(false),
             abi_warned: Mutex::new(HashSet::new()),
+            shadow: RwLock::new(None),
         })
+    }
+
+    pub fn set_shadow(&self, shadow: Option<Arc<crate::shadow::ShadowHandle>>) {
+        *self
+            .shadow
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = shadow;
     }
 
     fn stitched(&self) -> bool {
@@ -583,6 +593,8 @@ struct Session {
     /// so hot-path checks avoid locking `hub.mem` / `ObservedTip` while the
     /// fleet tip is unchanged.
     cached_tip: (u64, u64, (Option<BlockPos>, Option<BlockPos>)),
+    /// Opt-in shadow tee handle (`Some` only for the single sampled session in `tee` mode).
+    shadow_tee: Option<crate::shadow::TeeHandle>,
 }
 
 impl Session {
@@ -641,6 +653,7 @@ impl Session {
             blockless_moved_at: None,
             seam_excluded: Vec::new(),
             cached_tip: (u64::MAX, 0, (None, None)),
+            shadow_tee: None,
         }
     }
 
@@ -666,6 +679,29 @@ impl Session {
     /// Take the latest published fleet view, if a new one exists. The loop
     /// acts on it next (a probe, a waiting status request, a standby, a wait
     /// or hold), as if it had seen the change itself.
+    fn sync_shadow_tee(&mut self, req: &BlocksRequest) {
+        let primary_ep = self.link.as_ref().map(|l| l.endpoint.as_ref());
+        if let Some(tee) = self.shadow_tee.as_ref() {
+            if !tee.update_request(req, primary_ep) {
+                self.shadow_tee = None;
+            } else {
+                return;
+            }
+        }
+        if req.end != u32::MAX {
+            return;
+        }
+        let shadow = self
+            .ctx
+            .shadow
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(shadow) = shadow {
+            self.shadow_tee = shadow.try_claim_tee(self.registry.info.id, req, primary_ep);
+        }
+    }
+
     fn sync_view(&mut self) {
         if self.view_rx.has_changed().unwrap_or(false) {
             self.view = self.view_rx.borrow_and_update().clone();
@@ -1305,6 +1341,7 @@ impl Session {
         self.registry
             .info
             .note_request(r.start, r.v1 && r.fetch_finality_data);
+        self.sync_shadow_tee(&r);
         let pre = self.c.new_request(r.clone());
         self.stuck_at = None;
         if let Some(link) = self.link.as_mut() {
@@ -1995,7 +2032,21 @@ impl Session {
         }
         let frame = match role {
             Role::Frozen => self.fill_prev_block(frame, &h, up),
-            Role::Live => frame,
+            Role::Live => {
+                // Opt-in shadow tee: when shadow is absent or this session is not sampled,
+                // this is a single `Option::is_none` branch with zero awaits and zero locks.
+                if let Some(tee) = self.shadow_tee.as_ref() {
+                    let owned = if frame.len() <= crate::shadow::TEE_COPY_MAX {
+                        Bytes::copy_from_slice(&frame)
+                    } else {
+                        frame.clone()
+                    };
+                    if !tee.offer(owned, h) && !tee.is_active() {
+                        self.shadow_tee = None;
+                    }
+                }
+                frame
+            }
         };
         let patch = self.compute_head_lib_patch(h.head, h.lib, role, up);
         let len = frame.len();

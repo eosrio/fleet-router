@@ -382,6 +382,13 @@ Every successful action is recorded as a `control` event and logged.
 | `POST /api/v1/listeners/{listener}/upstreams/{endpoint}/clear-quarantine` | | Remove its active block-range quarantines. |
 | `POST /api/v1/sessions/{id}/move` | | Move one session to another upstream with the normal failover. Returns `409` when no other upstream can take it, by the same rule as a drain. |
 | `POST /api/v1/sessions/{id}/close` | | Close one session with WebSocket close code 1000 and reason `closed by operator`. |
+| `POST /api/v1/shadow/{listener}/reset` | | Clear shadow comparator counters, window telemetry, and divergence ring buffer for `{listener}`. |
+| `POST /api/v1/shadow/{listener}/resample` | | Tee mode only: release the currently sampled production session so the next eligible live session claims the tee. Returns `400` in probe mode. |
+
+### Shadow comparator read endpoints
+
+- `GET /api/v1/shadow` — returns `{"shadows": [...]}` with per-listener shadow summaries (mode, connection state, blocks compared/identical/divergent, lag, drop/eviction/rewind counters, and up to 10 recent divergences). Each listener in `GET /api/v1/status` also carries its optional `shadow` summary object when enabled.
+- `GET /api/v1/shadow/{listener}/report` — returns an `antelope-ship-diff/v1` JSON report matching `antelope-node ship diff` (`schema`, `chain_id`, `abi_identical`, `protocol`, `overlap`, `range`, `divergences`, `field_divergence_counts`, `spring`/`rust` `EndpointTelemetry`, arrival skew, plus optional additive `shadow` metadata).
 
 Upstream actions return the updated upstream object (same shape as in `status`). Session actions return `202` with `{"ok": true}`; the move or close happens asynchronously and shows up as an event.
 

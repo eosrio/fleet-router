@@ -550,6 +550,7 @@ mod tests {
             state_db,
             hub: None,
             chain_api: None,
+            shadow: None,
         };
         Arc::new(AppState {
             runtime: Default::default(),
@@ -726,6 +727,7 @@ mod tests {
                         blocks: None,
                     }],
                 }),
+                shadow: None,
             }],
         };
         let html = render_status_page(&status);

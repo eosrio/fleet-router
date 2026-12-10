@@ -26,6 +26,8 @@ use crate::chain_api::ChainApiCtx;
 use crate::fleet::planner::can_take_over;
 use crate::health::ListenerHealthState;
 use crate::models::{Role, Server, ServerConfigDb, ServerState};
+use crate::shadow::report::ShipDiffReport;
+use crate::shadow::{ShadowHandle, ShadowSummary};
 use crate::ship::Range;
 use crate::tasks::hex_32;
 use crate::telemetry::{self, Event, EventKind, Level, ListenerStats};
@@ -228,6 +230,9 @@ pub struct ListenerView {
     /// client that does not know the field still reads the SHiP view.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chain_api: Option<ChainApiView>,
+    /// Present when this listener has an enabled SHiP shadow comparator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<ShadowSummary>,
 }
 
 /// One listener's chain API, as the dashboard shows it.
@@ -453,6 +458,7 @@ async fn listener_view(ctx: &ListenerContext, now: Instant, sessions: usize) -> 
             .chain_api
             .as_deref()
             .map(|api| chain_api_view(api, now)),
+        shadow: ctx.health.shadow.as_deref().map(ShadowHandle::summary),
     }
 }
 
@@ -1158,6 +1164,102 @@ async fn post_session_close(
     session_action(&app, id, SessionAction::Close).await
 }
 
+fn find_shadow<'a>(app: &'a AppState, listener: &str) -> Result<&'a Arc<ShadowHandle>, ApiError> {
+    let ctx = app
+        .listeners
+        .iter()
+        .find(|l| l.name() == listener)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("listener '{listener}' not found"),
+            )
+        })?;
+    ctx.health.shadow.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("listener '{listener}' has no shadow comparator enabled"),
+        )
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ShadowListResponse {
+    shadows: Vec<ShadowSummary>,
+}
+
+async fn get_shadow(State(app): State<SharedState>) -> Json<ShadowListResponse> {
+    let app = app.current();
+    let shadows = app
+        .listeners
+        .iter()
+        .filter_map(|l| l.health.shadow.as_deref().map(ShadowHandle::summary))
+        .collect();
+    Json(ShadowListResponse { shadows })
+}
+
+async fn get_shadow_report(
+    State(app): State<SharedState>,
+    Path(listener): Path<String>,
+) -> Result<Json<ShipDiffReport>, ApiError> {
+    let app = app.current();
+    let shadow = find_shadow(&app, &listener)?;
+    Ok(Json(shadow.report()))
+}
+
+async fn post_shadow_reset(
+    State(app): State<SharedState>,
+    headers: HeaderMap,
+    Path(listener): Path<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let app = app.current();
+    authorize(&app, &headers)?;
+    let shadow = find_shadow(&app, &listener)?;
+    shadow.reset();
+    tracing::info!(listener = %listener, "shadow comparator reset by operator");
+    telemetry::global().emit(
+        Event::new(
+            Level::Info,
+            EventKind::Control,
+            format!("shadow comparator reset on listener '{listener}'"),
+        )
+        .listener(&listener),
+    );
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "listener": listener })),
+    ))
+}
+
+async fn post_shadow_resample(
+    State(app): State<SharedState>,
+    headers: HeaderMap,
+    Path(listener): Path<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let app = app.current();
+    authorize(&app, &headers)?;
+    let shadow = find_shadow(&app, &listener)?;
+    if !shadow.resample() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("listener '{listener}' shadow comparator is not in tee mode"),
+        ));
+    }
+    tracing::info!(listener = %listener, "shadow tee resample requested by operator");
+    telemetry::global().emit(
+        Event::new(
+            Level::Info,
+            EventKind::Control,
+            format!("shadow tee resample requested on listener '{listener}'"),
+        )
+        .listener(&listener),
+    );
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "listener": listener })),
+    ))
+}
+
 async fn api_not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "not found")
 }
@@ -1185,6 +1287,10 @@ pub fn router() -> Router<SharedState> {
         )
         .route("/sessions/{id}/move", post(post_session_move))
         .route("/sessions/{id}/close", post(post_session_close))
+        .route("/shadow", get(get_shadow))
+        .route("/shadow/{listener}/report", get(get_shadow_report))
+        .route("/shadow/{listener}/reset", post(post_shadow_reset))
+        .route("/shadow/{listener}/resample", post(post_shadow_resample))
         .fallback(api_not_found)
 }
 
@@ -1315,6 +1421,7 @@ mod tests {
                 state_db: hub.state.clone(),
                 hub: Some(hub.clone()),
                 chain_api: None,
+                shadow: None,
             },
             config_db: build_config_db(servers),
             order: vec![archive.to_string(), live.to_string()],
@@ -1373,6 +1480,7 @@ mod tests {
                 state_db,
                 hub: None,
                 chain_api: None,
+                shadow: None,
             },
             config_db: crate::models::build_config_db(servers),
             order: vec!["127.0.0.1:18083".to_string(), "127.0.0.1:18084".to_string()],

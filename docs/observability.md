@@ -307,3 +307,22 @@ Starting points for a stitched listener:
 Alert on holes with the two coverage gauges, not on `fleet_router_fleet_live_overlap_blocks`: an overlap of `0` or `1` block is the normal shape right after a cut-over, and a hole between the archives and the live tier already shows as a gap or as offline coverage.
 
 For a chain API: `fleet_router_upstream_api_up == 0` and `fleet_router_upstream_api_chain_id_mismatch == 1` per upstream, and a rising share of `fleet_router_api_requests_total{code="5xx"}`.
+
+## Shadow comparator metrics
+
+When at least one listener enables `shadow`, `/metrics` exposes the following per-listener series (shadow status never affects `/ready`):
+
+- `fleet_router_shadow_up` (gauge): `1` when the shadow link is connected and its `chain_id` matches, `0` otherwise.
+- `fleet_router_shadow_blocks_compared_total` (counter): finalized blocks compared byte-for-byte.
+- `fleet_router_shadow_divergences_total{field="..."}` (counter): divergent blocks per field (`this_block`, `prev_block`, `block`, `traces`, `deltas`, `finality_data`).
+- `fleet_router_shadow_last_divergence_block` (gauge): block number of the most recent divergence (`0` if none).
+- `fleet_router_shadow_dropped_total{reason="queue_full"|"byte_budget"}` (counter): primary frames dropped instead of applying backpressure.
+- `fleet_router_shadow_evicted_total{side="primary"|"shadow"}` (counter): pending unmatched blocks evicted oldest-first.
+- `fleet_router_shadow_rewinds_total{side="primary"|"shadow"}` (counter): fork/reconnect stream rewinds.
+- `fleet_router_shadow_skipped_total{reason="no_this_block"|"decode_error"|"already_finalized"}` (counter): frames skipped without comparison.
+- `fleet_router_shadow_lag_blocks` (gauge): primary head block minus shadow head block.
+- `fleet_router_shadow_head_block{side="primary"|"shadow"}` (gauge): latest head reported per side.
+- `fleet_router_shadow_frame_latency_seconds{side="primary"|"shadow"}` (histogram): inter-frame arrival interval per side.
+- `fleet_router_shadow_bytes_total{side="primary"|"shadow"}` (counter): frame bytes observed per side.
+
+Divergences also emit rate-limited (at most 1/block and 1/s per listener) `shadow_divergence` error events to `/api/v1/events`, alongside `shadow_up` and `shadow_down` lifecycle events.

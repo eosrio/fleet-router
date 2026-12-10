@@ -413,6 +413,7 @@ mod tests {
                         state_db: build_state_db(servers.clone()),
                         hub: None,
                         chain_api: None,
+                        shadow: None,
                     },
                     config_db: build_config_db(servers),
                     order: vec![name.into()],

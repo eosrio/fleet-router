@@ -380,7 +380,7 @@ fn is_uri_scheme(scheme: &str) -> bool {
 }
 
 /// Dial URL for `endpoint`. Bare addresses get a `ws://` prefix.
-fn dial_url(endpoint: &str) -> String {
+pub(crate) fn dial_url(endpoint: &str) -> String {
     let endpoint = endpoint.trim();
     if let Some((scheme, rest)) = endpoint.split_once("://") {
         if is_uri_scheme(scheme) {
@@ -492,6 +492,146 @@ pub struct ListenerConfig {
     /// Overrides top-level [`ServerConfig::tls`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsConfig>,
+    /// Optional non-blocking SHiP shadow comparator configuration for this listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<ShadowConfig>,
+}
+
+/// How the shadow comparator obtains primary SHiP frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShadowMode {
+    /// Comparator opens its own dedicated SHiP link to the primary server.
+    #[default]
+    Probe,
+    /// Comparator taps one sampled production client session (non-blocking `try_send`).
+    Tee,
+}
+
+impl ShadowMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Probe => "probe",
+            Self::Tee => "tee",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_shadow_name() -> String {
+    "shadow".to_string()
+}
+fn default_shadow_fields() -> Vec<String> {
+    crate::shadow::report::SHIP_DIFF_FIELDS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+fn default_shadow_queue_frames() -> usize {
+    256
+}
+fn default_shadow_queue_bytes() -> usize {
+    256 * 1024 * 1024
+}
+fn default_shadow_max_pending_blocks() -> usize {
+    4096
+}
+fn default_shadow_report_divergences() -> usize {
+    1000
+}
+fn default_shadow_reconnect_ms() -> u64 {
+    3000
+}
+
+/// Fetch flags sent by the shadow comparator in `probe` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowFetchConfig {
+    #[serde(default = "default_true")]
+    pub block: bool,
+    #[serde(default = "default_true")]
+    pub traces: bool,
+    #[serde(default = "default_true")]
+    pub deltas: bool,
+    #[serde(default = "default_true")]
+    pub finality_data: bool,
+}
+
+impl Default for ShadowFetchConfig {
+    fn default() -> Self {
+        Self {
+            block: true,
+            traces: true,
+            deltas: true,
+            finality_data: true,
+        }
+    }
+}
+
+/// Per-listener SHiP shadow comparator configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: ShadowMode,
+    /// Name or endpoint of the primary live server to compare against (probe mode).
+    /// Defaults to the first enabled live SHiP server in this listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<String>,
+    /// Display name for the shadow candidate endpoint.
+    #[serde(default = "default_shadow_name")]
+    pub name: String,
+    /// Candidate SHiP endpoint (`host:port`, `ws://`, or `wss://`).
+    /// Must NOT match any endpoint in `servers`.
+    #[serde(default)]
+    pub endpoint: String,
+    /// Optional start block number in probe mode (`None` = primary's LIB at start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_block: Option<u32>,
+    /// Request only irreversible blocks in probe mode (default `true`; forced `false` in tee mode).
+    #[serde(default = "default_true")]
+    pub irreversible_only: bool,
+    #[serde(default)]
+    pub fetch: ShadowFetchConfig,
+    /// Subset of `["this_block", "prev_block", "block", "traces", "deltas", "finality_data"]`.
+    #[serde(default = "default_shadow_fields")]
+    pub fields: Vec<String>,
+    /// Bounded primary-to-comparator channel capacity in frames.
+    #[serde(default = "default_shadow_queue_frames")]
+    pub queue_frames: usize,
+    /// Byte budget for buffered frames (must be >= `max_message_bytes`).
+    #[serde(default = "default_shadow_queue_bytes")]
+    pub queue_bytes: usize,
+    /// Maximum pending unmatched blocks per side before oldest-first eviction (`>= 16`).
+    #[serde(default = "default_shadow_max_pending_blocks")]
+    pub max_pending_blocks: usize,
+    /// Ring buffer size of detailed divergences kept for `/report`.
+    #[serde(default = "default_shadow_report_divergences")]
+    pub report_divergences: usize,
+    /// Base reconnect backoff in milliseconds (`> 0`).
+    #[serde(default = "default_shadow_reconnect_ms")]
+    pub reconnect_ms: u64,
+}
+
+/// Validated, normalized shadow comparator configuration ready to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedShadow {
+    pub mode: ShadowMode,
+    pub primary_name: String,
+    pub primary_endpoint: String,
+    pub shadow_name: String,
+    pub shadow_endpoint: String,
+    pub start_block: Option<u32>,
+    pub irreversible_only: bool,
+    pub fetch: ShadowFetchConfig,
+    pub fields: crate::shadow::compare::CompareFields,
+    pub queue_frames: usize,
+    pub queue_bytes: usize,
+    pub max_pending_blocks: usize,
+    pub report_divergences: usize,
+    pub reconnect_ms: u64,
 }
 
 /// A validated, normalized listener ready to be bound and monitored at runtime.
@@ -576,6 +716,10 @@ pub struct ServerConfig {
     /// as the default TLS config for listeners that omit their own `tls`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsConfig>,
+    /// Opt-in SHiP shadow comparator. Single-listener mode only. With `listeners`,
+    /// set it on each listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<ShadowConfig>,
     /// Named ingress listeners for multi-port / multi-network deployments.
     #[serde(default)]
     pub listeners: Vec<ListenerConfig>,
@@ -739,6 +883,121 @@ pub fn parse_chain_id(raw: &str, listener_ctx: Option<&str>) -> Result<[u8; 32]>
         out[i] = u8::from_str_radix(s, 16).unwrap();
     }
     Ok(out)
+}
+
+fn validate_shadow(
+    shadow: &ShadowConfig,
+    servers: &[Server],
+    max_message_bytes: usize,
+    listener_ctx: Option<&str>,
+) -> Result<()> {
+    let prefix = listener_prefix(listener_ctx);
+    let ep_trimmed = shadow.endpoint.trim();
+    if !ep_trimmed.is_empty() {
+        let shadow_id = upstream_identity(ep_trimmed)
+            .map_err(|err| anyhow!("{prefix}shadow.endpoint: {err}"))?;
+        for s in servers {
+            if !s.has_ship_endpoint() {
+                continue;
+            }
+            if let Ok(server_id) = upstream_identity(&s.endpoint) {
+                if server_id == shadow_id {
+                    bail!(
+                        "{prefix}shadow.endpoint '{}' must not duplicate server '{}' ({})",
+                        shadow.endpoint,
+                        s.name,
+                        s.endpoint
+                    );
+                }
+            }
+        }
+    }
+    if !shadow.enabled {
+        return Ok(());
+    }
+    if ep_trimmed.is_empty() {
+        bail!("{prefix}shadow.endpoint must not be empty when shadow.enabled is true");
+    }
+    if shadow.name.trim().is_empty() {
+        bail!("{prefix}shadow.name must not be empty");
+    }
+    if shadow.queue_frames == 0 {
+        bail!("{prefix}shadow.queue_frames must be at least 1");
+    }
+    if shadow.queue_bytes < max_message_bytes {
+        bail!(
+            "{prefix}shadow.queue_bytes ({}) must be at least max_message_bytes ({max_message_bytes})",
+            shadow.queue_bytes
+        );
+    }
+    if shadow.max_pending_blocks < 16 {
+        bail!("{prefix}shadow.max_pending_blocks must be at least 16");
+    }
+    if shadow.reconnect_ms == 0 {
+        bail!("{prefix}shadow.reconnect_ms must be greater than 0");
+    }
+    crate::shadow::compare::CompareFields::from_names(&shadow.fields)
+        .map_err(|e| anyhow!("{prefix}{e}"))?;
+    let primary = select_shadow_primary(shadow.primary.as_deref(), servers);
+    if primary.is_none() {
+        match shadow.primary.as_deref() {
+            Some(wanted) => bail!(
+                "{prefix}shadow.primary '{wanted}' does not match an enabled live SHiP server"
+            ),
+            None => bail!(
+                "{prefix}shadow requires at least one enabled live SHiP server in this listener"
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn select_shadow_primary<'a>(wanted: Option<&str>, servers: &'a [Server]) -> Option<&'a Server> {
+    let live_ship = |s: &&Server| s.enabled && s.role.is_live() && s.has_ship_endpoint();
+    match wanted.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(target) => {
+            let target_id = upstream_identity(target).ok();
+            servers.iter().filter(live_ship).find(|s| {
+                s.name == target
+                    || s.endpoint == target
+                    || target_id.as_ref().is_some_and(|tid| {
+                        upstream_identity(&s.endpoint).is_ok_and(|sid| sid == *tid)
+                    })
+            })
+        }
+        None => servers.iter().find(live_ship),
+    }
+}
+
+fn resolve_shadow(shadow: &ShadowConfig, servers: &[Server]) -> Option<ResolvedShadow> {
+    if !shadow.enabled {
+        return None;
+    }
+    let primary = select_shadow_primary(shadow.primary.as_deref(), servers)?;
+    let fields = crate::shadow::compare::CompareFields::from_names(&shadow.fields).ok()?;
+    Some(ResolvedShadow {
+        mode: shadow.mode,
+        primary_name: primary.name.clone(),
+        primary_endpoint: primary.endpoint.clone(),
+        shadow_name: shadow.name.trim().to_string(),
+        shadow_endpoint: shadow.endpoint.trim().to_string(),
+        start_block: if shadow.mode == ShadowMode::Probe {
+            shadow.start_block
+        } else {
+            None
+        },
+        irreversible_only: match shadow.mode {
+            ShadowMode::Probe => shadow.irreversible_only,
+            ShadowMode::Tee => false,
+        },
+        fetch: shadow.fetch,
+        fields,
+        queue_frames: shadow.queue_frames,
+        queue_bytes: shadow.queue_bytes,
+        max_pending_blocks: shadow.max_pending_blocks,
+        report_divergences: shadow.report_divergences,
+        reconnect_ms: shadow.reconnect_ms,
+    })
 }
 
 fn validate_servers(servers: &[Server], listener_ctx: Option<&str>) -> Result<()> {
@@ -1620,6 +1879,9 @@ impl ServerConfig {
             if let Some(api) = &self.chain_api {
                 validate_chain_api(api, &self.servers, None)?;
             }
+            if let Some(shadow) = &self.shadow {
+                validate_shadow(shadow, &self.servers, self.max_message_bytes, None)?;
+            }
         } else {
             if self.listen_port != 0 {
                 bail!(
@@ -1654,6 +1916,11 @@ impl ServerConfig {
             if self.chain_api.is_some() {
                 bail!(
                     "top-level 'chain_api' cannot be combined with 'listeners'; set 'chain_api' on each listener"
+                );
+            }
+            if self.shadow.is_some() {
+                bail!(
+                    "top-level 'shadow' cannot be combined with 'listeners'; set 'shadow' on each listener"
                 );
             }
             let mut seen_names = HashMap::<String, usize>::new();
@@ -1735,6 +2002,14 @@ impl ServerConfig {
                 if let Some(api) = &listener.chain_api {
                     validate_chain_api(api, &listener.servers, Some(name))?;
                 }
+                if let Some(shadow) = &listener.shadow {
+                    validate_shadow(
+                        shadow,
+                        &listener.servers,
+                        self.max_message_bytes,
+                        Some(name),
+                    )?;
+                }
             }
         }
 
@@ -1815,6 +2090,26 @@ impl ServerConfig {
                         &l.servers,
                         l.tls.as_ref().or(self.tls.as_ref()),
                     )
+                })
+                .collect()
+        }
+    }
+
+    /// Effective shadow comparator configuration for each SHiP listener, in the
+    /// order of [`Self::resolved_listeners`]. `None` when absent or `enabled: false`.
+    pub fn resolved_shadows(&self) -> Vec<Option<ResolvedShadow>> {
+        if self.listeners.is_empty() {
+            vec![self
+                .shadow
+                .as_ref()
+                .and_then(|s| resolve_shadow(s, &self.servers))]
+        } else {
+            self.listeners
+                .iter()
+                .map(|l| {
+                    l.shadow
+                        .as_ref()
+                        .and_then(|s| resolve_shadow(s, &l.servers))
                 })
                 .collect()
         }
@@ -5069,5 +5364,94 @@ mod tests {
             validation_error(&bad_frozen),
             "server 'http-only-frozen': frozen server requires a SHiP endpoint"
         );
+    }
+
+    #[test]
+    fn shadow_config_validation_rejects_duplicate_endpoint_and_bad_bounds() {
+        // Duplicate endpoint (even with ws:// vs host:port spelling) is rejected.
+        let dup = single(
+            serde_json::json!([
+                { "name": "spring-1", "endpoint": "127.0.0.1:18080", "enabled": true }
+            ]),
+            serde_json::json!({
+                "shadow": {
+                    "enabled": true,
+                    "endpoint": "ws://127.0.0.1:18080"
+                }
+            }),
+        );
+        assert!(validation_error(&dup).contains("must not duplicate"));
+
+        // Valid probe config resolves default primary and fields.
+        let ok = single(
+            serde_json::json!([
+                { "name": "spring-1", "endpoint": "127.0.0.1:18080", "enabled": true }
+            ]),
+            serde_json::json!({
+                "shadow": {
+                    "enabled": true,
+                    "name": "antelope-node",
+                    "endpoint": "ws://127.0.0.1:28080"
+                }
+            }),
+        );
+        ok.validate().expect("valid shadow config");
+        let resolved = ok.resolved_shadows().into_iter().next().unwrap().unwrap();
+        assert_eq!(resolved.mode, ShadowMode::Probe);
+        assert_eq!(resolved.primary_name, "spring-1");
+        assert_eq!(resolved.primary_endpoint, "127.0.0.1:18080");
+        assert_eq!(resolved.shadow_name, "antelope-node");
+        assert!(resolved.irreversible_only);
+
+        // Tee mode forces irreversible_only = false and clears start_block.
+        let tee = single(
+            serde_json::json!([
+                { "name": "spring-1", "endpoint": "127.0.0.1:18080", "enabled": true }
+            ]),
+            serde_json::json!({
+                "shadow": {
+                    "enabled": true,
+                    "mode": "tee",
+                    "start_block": 100,
+                    "irreversible_only": true,
+                    "endpoint": "ws://127.0.0.1:28080"
+                }
+            }),
+        );
+        tee.validate().expect("valid tee shadow config");
+        let rtee = tee.resolved_shadows().into_iter().next().unwrap().unwrap();
+        assert_eq!(rtee.mode, ShadowMode::Tee);
+        assert!(!rtee.irreversible_only);
+        assert_eq!(rtee.start_block, None);
+
+        // Unknown primary rejected.
+        let bad_primary = single(
+            serde_json::json!([
+                { "name": "spring-1", "endpoint": "127.0.0.1:18080", "enabled": true }
+            ]),
+            serde_json::json!({
+                "shadow": {
+                    "enabled": true,
+                    "primary": "nonexistent",
+                    "endpoint": "ws://127.0.0.1:28080"
+                }
+            }),
+        );
+        assert!(validation_error(&bad_primary).contains("does not match an enabled live"));
+
+        // queue_bytes < max_message_bytes rejected.
+        let bad_bytes = single(
+            serde_json::json!([
+                { "name": "spring-1", "endpoint": "127.0.0.1:18080", "enabled": true }
+            ]),
+            serde_json::json!({
+                "shadow": {
+                    "enabled": true,
+                    "endpoint": "ws://127.0.0.1:28080",
+                    "queue_bytes": 1024
+                }
+            }),
+        );
+        assert!(validation_error(&bad_bytes).contains("max_message_bytes"));
     }
 }

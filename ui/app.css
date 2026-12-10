@@ -1830,3 +1830,39 @@ main {
   .config-draft { flex-basis: 100%; order: 1; margin: 0.5rem 0 0; }
   #config-source { min-height: 20rem; padding: 0.75rem; }
 }
+
+.shadow-section {
+  border-top: 1px solid var(--rule);
+  padding: 0.85rem 1.25rem 1rem;
+}
+.shadow-plate {
+  padding: 0 0 0.55rem;
+  border-bottom: 0;
+  gap: 0.75rem;
+}
+.shadow-report-link {
+  margin-left: auto;
+  font-size: 0.8rem;
+  color: var(--accent);
+  text-decoration: none;
+}
+.shadow-report-link:hover { text-decoration: underline; }
+.shadow-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem 1.15rem;
+  font-size: 0.82rem;
+  color: var(--ink-2);
+}
+.shadow-metrics .is-warn { color: var(--warn); }
+.shadow-divs {
+  margin: 0.65rem 0 0;
+  padding: 0.5rem 0.75rem;
+  list-style: none;
+  background: var(--inset);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  font-size: 0.76rem;
+  display: grid;
+  gap: 0.25rem;
+}

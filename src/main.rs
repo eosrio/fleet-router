@@ -51,6 +51,7 @@ mod http;
 mod models;
 mod runtime;
 mod session;
+mod shadow;
 mod ship;
 mod tasks;
 mod telemetry;

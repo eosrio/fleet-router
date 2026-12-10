@@ -4,6 +4,7 @@
 // must never be used as a second, contradictory measure of head lag.
 
 import { beginChainApiPass, chainApiBackendStatus, chainApiReadiness, ChainApiSection, endChainApiPass } from "./chainapi.js";
+import { ShadowSection } from "./shadow.js";
 import { axisMarkup, trackMarkup, trackLabel } from "./track.js";
 import { bestHead, currentRates, headLag, isFlashing, store } from "./store.js";
 import {
@@ -127,12 +128,14 @@ class ListenerPanel {
       this.body,
     );
     this.chain = new ChainApiSection(name);
+    this.shadow = new ShadowSection(name);
     this.node = el(
       "section.panel",
       { "aria-labelledby": this.title.id },
       el("div.plate", null, this.title, this.meta),
       this.board,
       this.chain.node,
+      this.shadow.node,
     );
     resize.observe(this.axisWide);
     resize.observe(this.axisNarrow);
@@ -169,6 +172,7 @@ class ListenerPanel {
     }
     this.drawAxes();
     this.chain.update(listener.chain_api, status.now_ms);
+    this.shadow.update(listener.shadow);
   }
 
   renderMeta(l) {

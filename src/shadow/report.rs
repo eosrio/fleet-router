@@ -217,3 +217,30 @@ pub struct ShipDiffReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow: Option<ShadowReportMeta>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A real `antelope-node ship diff` report (`antelope-ship-diff/v1`) must
+    /// deserialize cleanly and re-serialize with zero missing, renamed, or extra keys.
+    #[test]
+    fn golden_ship_diff_report_fixture_round_trips_losslessly() {
+        let raw = include_str!("../../tests/fixtures/ship_diff_report.json");
+        let original: serde_json::Value = serde_json::from_str(raw).expect("parse golden JSON");
+        let parsed: ShipDiffReport =
+            serde_json::from_str(raw).expect("deserialize into ShipDiffReport");
+        assert_eq!(parsed.schema, SHIP_DIFF_REPORT_SCHEMA);
+        assert_eq!(parsed.divergent_blocks, 1);
+        assert_eq!(parsed.divergences.len(), 1);
+        assert_eq!(parsed.divergences[0].block_num, 1234);
+        assert_eq!(parsed.divergences[0].fields[0].first_diff_offset, Some(812));
+        assert!(parsed.shadow.is_none());
+
+        let reserialized = serde_json::to_value(&parsed).expect("reserialize ShipDiffReport");
+        assert_eq!(
+            reserialized, original,
+            "ShipDiffReport must match antelope-ship-diff/v1 schema verbatim"
+        );
+    }
+}

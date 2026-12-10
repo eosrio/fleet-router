@@ -10,8 +10,6 @@
 //! - `tee` (opt-in): taps one sampled production client session via a bounded,
 //!   non-blocking `try_send` + byte budget.
 
-#![allow(dead_code)]
-
 pub mod compare;
 pub mod report;
 
@@ -56,6 +54,7 @@ const MAX_BACKOFF_MS: u64 = 30_000;
 
 /// Maximum small frame size copied into an independent buffer before handoff in tee mode
 /// so the session's `FastWs` read buffer can reclaim immediately.
+#[allow(dead_code)]
 pub const TEE_COPY_MAX: usize = 64 * 1024;
 
 type ShadowWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -376,18 +375,6 @@ impl ShadowHandle {
         }
 
         handle
-    }
-
-    pub fn config(&self) -> &ResolvedShadow {
-        &self.config
-    }
-
-    pub fn listener(&self) -> &str {
-        &self.listener
-    }
-
-    pub fn is_up(&self) -> bool {
-        self.up.load(Ordering::Relaxed)
     }
 
     /// Non-blocking handoff of one primary block result into the comparator queue.

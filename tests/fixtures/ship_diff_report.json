@@ -1,0 +1,97 @@
+{
+  "schema": "antelope-ship-diff/v1",
+  "chain_id": "aca376f206b8fc25a6ed44dbdc66547c36c6c33e3a119ffbeaef943642f0e906",
+  "abi_identical": true,
+  "protocol": "v1",
+  "overlap": {
+    "begin": 1000,
+    "end": 121000
+  },
+  "range": {
+    "begin": 1000,
+    "end": 121000
+  },
+  "irreversible_only": true,
+  "fetch_block": true,
+  "fetch_traces": true,
+  "fetch_deltas": true,
+  "fetch_finality_data": true,
+  "blocks_compared": 120000,
+  "blocks_identical": 119999,
+  "divergent_blocks": 1,
+  "unmatched_blocks": 0,
+  "divergences": [
+    {
+      "block_num": 1234,
+      "spring_block_id": "000004d2a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c",
+      "rust_block_id": "000004d2a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c",
+      "missing_on": null,
+      "fields": [
+        {
+          "field": "traces",
+          "spring_len": 4096,
+          "rust_len": 4096,
+          "len_delta": 0,
+          "first_diff_offset": 812,
+          "spring_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "rust_sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        }
+      ]
+    }
+  ],
+  "divergences_truncated": false,
+  "field_divergence_counts": {
+    "traces": 1
+  },
+  "bytes_compared": 987654321,
+  "aborted_fail_fast": false,
+  "arrival_skew_ms_mean": 4.2,
+  "arrival_skew_ms_max_abs": 18.5,
+  "spring": {
+    "url": "ws://127.0.0.1:18080",
+    "resolved_addr": "127.0.0.1:18080",
+    "connect_ms": 1.4,
+    "status_rtt_ms": 0.9,
+    "abi_sha256": "f17a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708",
+    "head_block_num": 121050,
+    "head_block_id": "0001d8ea112233445566778899aabbccddeeff00112233445566778899aabbcc",
+    "last_irreversible_block_num": 121000,
+    "available": {
+      "begin": 1,
+      "end": 121051
+    },
+    "messages": 120000,
+    "payload_bytes": 493827160,
+    "rewinds": 0,
+    "first_block_ms": 2.1,
+    "mean_inter_arrival_ms": 0.4,
+    "max_inter_arrival_ms": 9.8,
+    "stream_secs": 48.0,
+    "blocks_per_sec": 2500.0,
+    "mib_per_sec": 9.81
+  },
+  "rust": {
+    "url": "ws://127.0.0.1:28080",
+    "resolved_addr": "127.0.0.1:28080",
+    "connect_ms": 1.1,
+    "status_rtt_ms": 0.7,
+    "abi_sha256": "f17a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708",
+    "head_block_num": 121050,
+    "head_block_id": "0001d8ea112233445566778899aabbccddeeff00112233445566778899aabbcc",
+    "last_irreversible_block_num": 121000,
+    "available": {
+      "begin": 1,
+      "end": 121051
+    },
+    "messages": 120000,
+    "payload_bytes": 493827161,
+    "rewinds": 0,
+    "first_block_ms": 1.9,
+    "mean_inter_arrival_ms": 0.4,
+    "max_inter_arrival_ms": 8.2,
+    "stream_secs": 48.0,
+    "blocks_per_sec": 2500.0,
+    "mib_per_sec": 9.81
+  },
+  "elapsed_ms": 48012.3
+}

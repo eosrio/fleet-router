@@ -727,6 +727,7 @@ mod tests {
                         blocks: None,
                     }],
                 }),
+                shadow: None,
             }],
         };
         let html = render_status_page(&status);

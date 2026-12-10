@@ -55,7 +55,7 @@ function matches(ev) {
 }
 
 function row(ev, isNew) {
-  const key = ev.level === "error" ? "key-failover" : ev.level === "warn" ? "key-stale" : ev.kind === "upstream_up" || ev.kind === "upstream_fresh" ? "key-set" : "";
+  const key = ev.level === "error" ? "key-failover" : ev.level === "warn" ? "key-stale" : ev.kind === "upstream_up" || ev.kind === "upstream_fresh" || ev.kind === "shadow_up" ? "key-set" : "";
   const where = [ev.listener, ev.upstream, ev.session !== null && ev.session !== undefined ? `session ${ev.session}` : null].filter(Boolean).join("  ");
   const node = el(
     `li.ev${isNew ? ".is-new" : ""}`,

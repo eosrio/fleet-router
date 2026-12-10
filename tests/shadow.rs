@@ -321,3 +321,170 @@ async fn probe_reversible_fork_converges_with_zero_false_divergences() {
         .unwrap_or(0.0);
     assert!(rewinds >= 1.0, "expected shadow rewind to be counted");
 }
+
+#[tokio::test]
+async fn control_api_shadow_summary_report_and_auth_gated_reset() {
+    const TOKEN: &str = "shadow-control-test-token-1234";
+
+    let (primary_ep, _primary) = start_mock(live_with_finality(1, 40)).await;
+    let mut s_cfg = live_with_finality(1, 40);
+    s_cfg.tamper_at_block = Some((15, TamperField::Traces, 7));
+    let (shadow_ep, _shadow) = start_mock(s_cfg).await;
+
+    let mut cfg = base_config(&[server("spring-1", &primary_ep)]);
+    cfg["dashboard"] = json!({
+        "enabled": true,
+        "control_token": TOKEN
+    });
+    cfg["shadow"] = json!({
+        "enabled": true,
+        "mode": "probe",
+        "primary": "spring-1",
+        "name": "antelope-node",
+        "endpoint": format!("ws://{shadow_ep}"),
+        "start_block": 1,
+        "irreversible_only": true,
+        "reconnect_ms": 200
+    });
+
+    let router = RouterProcess::start(cfg).await;
+    let mport = router.metrics();
+    wait_metric_ge(
+        mport,
+        "fleet_router_shadow_divergences_total{field=\"traces\"}",
+        1.0,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{mport}");
+
+    // 1. GET /api/v1/shadow returns per-listener summary.
+    let summary: Value = client
+        .get(format!("{base}/api/v1/shadow"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let shadows = summary["shadows"].as_array().expect("shadows array");
+    assert_eq!(shadows.len(), 1);
+    assert_eq!(shadows[0]["listener"], "default");
+    assert_eq!(shadows[0]["divergent_blocks"], 1);
+    assert_eq!(shadows[0]["last_divergence_block"], 15);
+    assert_eq!(
+        shadows[0]["recent_divergences"].as_array().unwrap().len(),
+        1
+    );
+
+    // 2. GET /api/v1/status carries listener.shadow for the dashboard Shadow card.
+    let status: Value = client
+        .get(format!("{base}/api/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["listeners"][0]["shadow"]["divergent_blocks"], 1);
+
+    // 3. GET /api/v1/shadow/default/report matches the golden antelope-ship-diff/v1 key schema verbatim.
+    let report: Value = client
+        .get(format!("{base}/api/v1/shadow/default/report"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let golden: Value =
+        serde_json::from_str(include_str!("fixtures/ship_diff_report.json")).unwrap();
+
+    assert_eq!(report["schema"], "antelope-ship-diff/v1");
+    assert_eq!(report["divergent_blocks"], 1);
+    assert_eq!(report["field_divergence_counts"]["traces"], 1);
+    let div = &report["divergences"][0];
+    assert_eq!(div["block_num"], 15);
+    assert_eq!(div["missing_on"], Value::Null);
+    let fd = &div["fields"][0];
+    assert_eq!(fd["field"], "traces");
+    assert_eq!(fd["first_diff_offset"], 7);
+    assert_eq!(fd["len_delta"], 0);
+    assert_ne!(fd["spring_sha256"], fd["rust_sha256"]);
+
+    // Verify 100% key-set parity against golden fixture (ignoring additive `shadow` metadata).
+    let golden_keys: std::collections::BTreeSet<&String> =
+        golden.as_object().unwrap().keys().collect();
+    let report_keys: std::collections::BTreeSet<&String> = report
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| k.as_str() != "shadow")
+        .collect();
+    assert_eq!(
+        report_keys, golden_keys,
+        "report top-level keys must match antelope-ship-diff/v1 golden fixture verbatim"
+    );
+    for side in ["spring", "rust"] {
+        let gk: std::collections::BTreeSet<&String> =
+            golden[side].as_object().unwrap().keys().collect();
+        let rk: std::collections::BTreeSet<&String> =
+            report[side].as_object().unwrap().keys().collect();
+        assert_eq!(
+            rk, gk,
+            "{side} EndpointTelemetry keys must match golden fixture"
+        );
+    }
+
+    // 4. POST /reset and /resample enforce Bearer token authentication.
+    let unauth = client
+        .post(format!("{base}/api/v1/shadow/default/reset"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let bad_tok = client
+        .post(format!("{base}/api/v1/shadow/default/reset"))
+        .bearer_auth("wrong-token-00000000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let resample_probe = client
+        .post(format!("{base}/api/v1/shadow/default/resample"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resample_probe.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 5. Authorized POST /reset clears counters and divergence ring.
+    let ok_reset = client
+        .post(format!("{base}/api/v1/shadow/default/reset"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_reset.status(), reqwest::StatusCode::OK);
+
+    let after: Value = client
+        .get(format!("{base}/api/v1/shadow/default/report"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after["divergent_blocks"], 0);
+    assert!(after["divergences"].as_array().unwrap().is_empty());
+}

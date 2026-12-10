@@ -231,15 +231,11 @@ pub struct ComparatorStats {
     pub skipped_already_finalized: u64,
     pub head_primary: u32,
     pub head_shadow: u32,
+    #[cfg(test)]
     pub lib_primary: u32,
+    #[cfg(test)]
     pub lib_shadow: u32,
-    pub last_finalized: Option<u32>,
     pub last_divergence_block: Option<u32>,
-    pub first_compared: Option<u32>,
-    pub last_compared: Option<u32>,
-    pub pending_primary: usize,
-    pub pending_shadow: usize,
-    pub pending_bytes: usize,
     pub divergences_truncated: bool,
     pub arrival_skew_ms_mean: Option<f64>,
     pub arrival_skew_ms_max_abs: Option<f64>,
@@ -368,10 +364,7 @@ impl Comparator {
         self.arrival_skew_max_abs_ms = 0.0;
     }
 
-    pub fn config(&self) -> &ComparatorConfig {
-        &self.cfg
-    }
-
+    #[cfg(test)]
     pub fn pending_bytes(&self) -> usize {
         self.pending_bytes
     }
@@ -421,15 +414,11 @@ impl Comparator {
             skipped_already_finalized: self.skipped_already_finalized,
             head_primary: self.head_primary,
             head_shadow: self.head_shadow,
+            #[cfg(test)]
             lib_primary: self.lib_primary,
+            #[cfg(test)]
             lib_shadow: self.lib_shadow,
-            last_finalized: self.last_finalized,
             last_divergence_block: self.last_divergence_block,
-            first_compared: self.first_compared,
-            last_compared: self.last_compared,
-            pending_primary: self.pending_primary.len(),
-            pending_shadow: self.pending_shadow.len(),
-            pending_bytes: self.pending_bytes,
             divergences_truncated: self.divergences_truncated,
             arrival_skew_ms_mean,
             arrival_skew_ms_max_abs,

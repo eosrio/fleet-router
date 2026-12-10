@@ -373,6 +373,12 @@ impl Comparator {
         self.last_finalized
     }
 
+    /// `true` when the primary buffer has reached `max_pending_blocks` while shadow has
+    /// fallen behind with no pending overlap to finalize.
+    pub fn primary_is_saturated(&self) -> bool {
+        self.pending_primary.len() >= self.cfg.max_pending_blocks && self.pending_shadow.is_empty()
+    }
+
     pub fn compared_range(&self) -> BlockRange {
         match (self.first_compared, self.last_compared) {
             (Some(first), Some(last)) => BlockRange {

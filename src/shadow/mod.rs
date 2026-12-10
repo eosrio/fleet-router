@@ -54,7 +54,6 @@ const MAX_BACKOFF_MS: u64 = 30_000;
 
 /// Maximum small frame size copied into an independent buffer before handoff in tee mode
 /// so the session's `FastWs` read buffer can reclaim immediately.
-#[allow(dead_code)]
 pub const TEE_COPY_MAX: usize = 64 * 1024;
 
 type ShadowWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -481,6 +480,7 @@ impl ShadowHandle {
 
     /// Full `antelope-ship-diff/v1` report built from the current comparator window.
     pub fn report(&self) -> ShipDiffReport {
+        let active_target = self.target_tx.borrow().clone();
         let guard = self.lock_state();
         let stats = guard.comparator.stats();
         let chain_id = guard
@@ -492,7 +492,8 @@ impl ShadowHandle {
             (Some(p), Some(s)) => p.sha256 == s.sha256,
             _ => false,
         };
-        let protocol = if guard.protocol_v1 { "v1" } else { "v0" }.to_string();
+        let protocol_v1 = active_target.as_ref().map_or(guard.protocol_v1, |t| t.v1);
+        let protocol = if protocol_v1 { "v1" } else { "v0" }.to_string();
         let overlap = guard
             .telemetry_primary
             .available
@@ -505,8 +506,23 @@ impl ShadowHandle {
             .telemetry_shadow
             .to_endpoint_telemetry(stats.rewinds_shadow);
         let elapsed_ms = guard.started_at.elapsed().as_secs_f64() * 1000.0;
-        let fetch = self.config.fetch;
-        let fetch_finality_data = guard.protocol_v1 && fetch.finality_data;
+        let (irreversible_only, fetch_block, fetch_traces, fetch_deltas, fetch_finality_data) =
+            match active_target {
+                Some(t) => (
+                    t.irreversible_only,
+                    t.fetch_block,
+                    t.fetch_traces,
+                    t.fetch_deltas,
+                    t.v1 && t.fetch_finality_data,
+                ),
+                None => (
+                    self.config.irreversible_only,
+                    self.config.fetch.block,
+                    self.config.fetch.traces,
+                    self.config.fetch.deltas,
+                    protocol_v1 && self.config.fetch.finality_data,
+                ),
+            };
 
         ShipDiffReport {
             schema: SHIP_DIFF_REPORT_SCHEMA.to_string(),
@@ -515,10 +531,10 @@ impl ShadowHandle {
             protocol,
             overlap,
             range,
-            irreversible_only: self.config.irreversible_only,
-            fetch_block: fetch.block,
-            fetch_traces: fetch.traces,
-            fetch_deltas: fetch.deltas,
+            irreversible_only,
+            fetch_block,
+            fetch_traces,
+            fetch_deltas,
             fetch_finality_data,
             blocks_compared: stats.blocks_compared,
             blocks_identical: stats.blocks_identical,
@@ -580,6 +596,60 @@ impl ShadowHandle {
         self.tee_session_id.store(0, Ordering::Relaxed);
         let _ = self.target_tx.send(None);
         true
+    }
+
+    /// Claim the single tee slot for an open-ended (`end == u32::MAX`) live production
+    /// session when this comparator runs in `tee` mode.
+    pub fn try_claim_tee(
+        self: &Arc<Self>,
+        session_id: u64,
+        req: &BlocksRequest,
+        primary_endpoint: Option<&str>,
+    ) -> Option<TeeHandle> {
+        if self.config.mode != ShadowMode::Tee || req.end != u32::MAX {
+            return None;
+        }
+        if self
+            .tee_claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        let generation = self.tee_generation.load(Ordering::Acquire);
+        self.tee_session_id.store(session_id, Ordering::Relaxed);
+        let target = {
+            let mut guard = self.lock_state();
+            guard.generation = guard.generation.saturating_add(1);
+            guard.protocol_v1 = req.v1;
+            if let Some(ep) = primary_endpoint {
+                guard.telemetry_primary.url = dial_url(ep);
+                guard.telemetry_primary.resolved_addr = ep.to_string();
+            }
+            guard.telemetry_primary.stream_started = Some(Instant::now());
+            StreamTarget {
+                generation: guard.generation,
+                v1: req.v1,
+                start: req.start,
+                irreversible_only: req.irreversible_only,
+                fetch_block: req.fetch_block,
+                fetch_traces: req.fetch_traces,
+                fetch_deltas: req.fetch_deltas,
+                fetch_finality_data: req.v1 && req.fetch_finality_data,
+            }
+        };
+        let _ = self.target_tx.send(Some(target));
+        Some(TeeHandle {
+            shadow: Arc::clone(self),
+            generation,
+        })
+    }
+
+    /// Stop accepting frames from any active tee handle (used on shadow reload/shutdown).
+    pub fn revoke_tee(&self) {
+        self.tee_generation.fetch_add(1, Ordering::AcqRel);
+        self.tee_claimed.store(false, Ordering::Release);
+        self.tee_session_id.store(0, Ordering::Relaxed);
     }
 
     fn set_shadow_up(&self, up: bool, reason: Option<String>) {
@@ -678,6 +748,70 @@ impl ShadowHandle {
     }
 }
 
+/// Non-blocking handle held by the single sampled production session in `tee` mode.
+///
+/// Dropping the handle releases the tee slot so the next eligible live session can
+/// claim it. Every method is strictly non-blocking (never awaits).
+pub struct TeeHandle {
+    shadow: Arc<ShadowHandle>,
+    generation: u64,
+}
+
+impl TeeHandle {
+    /// Whether this handle is still the active sampled session (not revoked by `resample` or reload).
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.shadow.tee_generation.load(Ordering::Acquire) == self.generation
+    }
+
+    /// Hand off one unpatched primary block frame into the comparator queue without ever awaiting.
+    #[inline]
+    pub fn offer(&self, frame: Bytes, head: ResultHead) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        self.shadow.offer_primary_nonblocking(frame, head)
+    }
+
+    /// Mirror a new open-ended `get_blocks` request from the sampled session onto the shadow link.
+    pub fn update_request(&self, req: &BlocksRequest, primary_endpoint: Option<&str>) -> bool {
+        if !self.is_active() || req.end != u32::MAX {
+            return false;
+        }
+        let target = {
+            let mut guard = self.shadow.lock_state();
+            guard.generation = guard.generation.saturating_add(1);
+            guard.protocol_v1 = req.v1;
+            if let Some(ep) = primary_endpoint {
+                guard.telemetry_primary.url = dial_url(ep);
+                guard.telemetry_primary.resolved_addr = ep.to_string();
+            }
+            StreamTarget {
+                generation: guard.generation,
+                v1: req.v1,
+                start: req.start,
+                irreversible_only: req.irreversible_only,
+                fetch_block: req.fetch_block,
+                fetch_traces: req.fetch_traces,
+                fetch_deltas: req.fetch_deltas,
+                fetch_finality_data: req.v1 && req.fetch_finality_data,
+            }
+        };
+        let _ = self.shadow.target_tx.send(Some(target));
+        true
+    }
+}
+
+impl Drop for TeeHandle {
+    fn drop(&mut self) {
+        if self.is_active() {
+            self.shadow.tee_claimed.store(false, Ordering::Release);
+            self.shadow.tee_session_id.store(0, Ordering::Relaxed);
+            let _ = self.shadow.target_tx.send(None);
+        }
+    }
+}
+
 async fn run_comparator_loop(
     handle: Arc<ShadowHandle>,
     mut primary_rx: mpsc::Receiver<InboundFrame>,
@@ -685,9 +819,17 @@ async fn run_comparator_loop(
     mut stop: broadcast::Receiver<()>,
 ) {
     loop {
+        // When the shadow side has stalled/throttled far behind (nothing buffered on shadow
+        // while primary's pending buffer is already full), pause draining `primary_rx` so the
+        // bounded channel fills and `offer_primary_nonblocking` drops immediately with
+        // `reason="queue_full"` instead of churning evictions.
+        let pause_primary = {
+            let guard = handle.lock_state();
+            guard.comparator.primary_is_saturated()
+        };
         tokio::select! {
             _ = stop.recv() => break,
-            Some(msg) = primary_rx.recv() => {
+            Some(msg) = primary_rx.recv(), if !pause_primary => {
                 if msg.accounted_bytes > 0 {
                     handle.in_flight_bytes.fetch_sub(msg.accounted_bytes, Ordering::AcqRel);
                 }

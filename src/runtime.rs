@@ -224,6 +224,7 @@ struct RunningShadow {
 
 impl Drop for RunningShadow {
     fn drop(&mut self) {
+        self.handle.revoke_tee();
         let _ = self.stop.send(());
     }
 }
@@ -573,6 +574,14 @@ impl Runtime {
         }
         // Dropping any remaining old entries sends stop to retired/replaced shadow tasks.
         engine.shadows = next_shadows;
+        for generation in &engine.active {
+            generation.ctx.set_shadow(
+                engine
+                    .shadows
+                    .get(generation.info.name())
+                    .map(|s| s.handle.clone()),
+            );
+        }
         engine.revision += 1;
         engine.source = source;
         engine.config = Some(config);
@@ -809,6 +818,9 @@ impl Runtime {
     pub async fn shutdown(&self) {
         let mut engine = self.engine.lock().await;
         engine.stopping = true;
+        for g in engine.active.iter().chain(&engine.draining) {
+            g.ctx.set_shadow(None);
+        }
         engine.shadows.clear();
         let _ = self.shutdown.send(());
         for (_, task) in engine.sockets.drain() {

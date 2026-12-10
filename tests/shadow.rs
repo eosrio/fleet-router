@@ -488,3 +488,306 @@ async fn control_api_shadow_summary_report_and_auth_gated_reset() {
     assert_eq!(after["divergent_blocks"], 0);
     assert!(after["divergences"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn tee_backpressure_never_slows_production_client_and_counts_drops() {
+    // Severely throttled shadow (256 B/s!) + queue_frames=1 + 16 pending cap.
+    // A 200-block stream with 4 KiB per field (~16 KiB/block = ~3.2 MiB total)
+    // would take hours at 256 B/s if the tee applied any backpressure.
+    let mut p_cfg = live_with_finality(1, 240);
+    p_cfg.block_data_size = 4096;
+    let (primary_ep, _primary) = start_mock(p_cfg).await;
+
+    let mut s_cfg = live_with_finality(1, 240);
+    s_cfg.block_data_size = 4096;
+    // Fast enough (~0.8s) to finish the initial SHiP ABI handshake, yet ~100x slower
+    // than the 200-block (~3.2 MiB) production burst.
+    s_cfg.throttle_bytes_per_sec = Some(32_768);
+    s_cfg.block_delay = Some(Duration::from_millis(200));
+    let (shadow_ep, _shadow) = start_mock(s_cfg).await;
+
+    let mut cfg = base_config(&[server("spring-1", &primary_ep)]);
+    cfg["shadow"] = json!({
+        "enabled": true,
+        "mode": "tee",
+        "name": "slow-shadow",
+        "endpoint": format!("ws://{shadow_ep}"),
+        "queue_frames": 1,
+        "max_pending_blocks": 16,
+        "reconnect_ms": 200
+    });
+
+    let router = RouterProcess::start(cfg).await;
+    let mport = router.metrics();
+    wait_metric(mport, "fleet_router_shadow_up 1", Duration::from_secs(5)).await;
+
+    let t0 = Instant::now();
+    let (mut writer, mut reader) = ws_connect(&router.ws_url()).await;
+    let abi = read_msg(&mut reader, Duration::from_secs(5)).await;
+    assert!(matches!(abi, Message::Text(_)));
+    let req = blocks(&BlocksReq {
+        v1: true,
+        start: 1,
+        end: u32::MAX,
+        max_in_flight: 250,
+        have_positions: Vec::new(),
+        irreversible_only: false,
+        fetch_block: true,
+        fetch_traces: true,
+        fetch_deltas: true,
+        fetch_finality_data: true,
+    });
+    writer.send(Message::Binary(req.into())).await.unwrap();
+    let (received, close) = read_blocks(&mut reader, 200, Duration::from_secs(5)).await;
+    let elapsed = t0.elapsed();
+    assert!(close.is_none(), "unexpected close: {close:?}");
+    assert_eq!(received.len(), 200);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "throttled shadow must never slow down production client (took {elapsed:?})"
+    );
+    drop(writer);
+    drop(reader);
+
+    wait_metric_ge(
+        mport,
+        "fleet_router_shadow_dropped_total{reason=\"queue_full\"}",
+        1.0,
+        Duration::from_secs(5),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tee_detects_tamper_on_forwarded_production_bytes() {
+    let (primary_ep, _primary) = start_mock(live_with_finality(1, 50)).await;
+    let mut s_cfg = live_with_finality(1, 50);
+    s_cfg.tamper_at_block = Some((15, TamperField::Traces, 5));
+    let (shadow_ep, _shadow) = start_mock(s_cfg).await;
+
+    let mut cfg = base_config(&[server("spring-1", &primary_ep)]);
+    cfg["dashboard"] = json!({ "enabled": true });
+    cfg["shadow"] = json!({
+        "enabled": true,
+        "mode": "tee",
+        "name": "antelope-node",
+        "endpoint": format!("ws://{shadow_ep}"),
+        "reconnect_ms": 200
+    });
+
+    let router = RouterProcess::start(cfg).await;
+    let mport = router.metrics();
+    wait_metric(mport, "fleet_router_shadow_up 1", Duration::from_secs(5)).await;
+
+    let (mut writer, mut reader) = ws_connect(&router.ws_url()).await;
+    let _abi = read_msg(&mut reader, Duration::from_secs(5)).await;
+    let req = blocks(&BlocksReq {
+        v1: true,
+        start: 1,
+        end: u32::MAX,
+        max_in_flight: 64,
+        have_positions: Vec::new(),
+        irreversible_only: false,
+        fetch_block: true,
+        fetch_traces: true,
+        fetch_deltas: true,
+        fetch_finality_data: true,
+    });
+    writer.send(Message::Binary(req.into())).await.unwrap();
+    let (received, close) = read_blocks(&mut reader, 40, Duration::from_secs(5)).await;
+    assert!(close.is_none());
+    assert_eq!(received.len(), 40);
+
+    wait_metric_ge(
+        mport,
+        "fleet_router_shadow_divergences_total{field=\"traces\"}",
+        1.0,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let (code, body) = http_get(mport, "/api/v1/shadow/default/report")
+        .await
+        .expect("GET report");
+    assert_eq!(code, 200);
+    let report: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(report["schema"], "antelope-ship-diff/v1");
+    assert_eq!(report["divergent_blocks"], 1);
+    assert_eq!(report["divergences"][0]["block_num"], 15);
+    assert_eq!(report["divergences"][0]["fields"][0]["field"], "traces");
+    assert_eq!(
+        report["divergences"][0]["fields"][0]["first_diff_offset"],
+        5
+    );
+}
+
+#[tokio::test]
+async fn tee_sampled_session_failover_realigns_with_zero_false_divergences() {
+    let (p1_ep, p1) = start_mock(live_with_finality(1, 55)).await;
+    let (p2_ep, _p2) = start_mock(live_with_finality(1, 55)).await;
+    let (shadow_ep, _shadow) = start_mock(live_with_finality(1, 55)).await;
+
+    let mut s1 = server("spring-1", &p1_ep);
+    s1["priority"] = json!(0);
+    let mut s2 = server("spring-2", &p2_ep);
+    s2["priority"] = json!(1);
+
+    let mut cfg = base_config(&[s1, s2]);
+    cfg["shadow"] = json!({
+        "enabled": true,
+        "mode": "tee",
+        "name": "antelope-node",
+        "endpoint": format!("ws://{shadow_ep}"),
+        "reconnect_ms": 200
+    });
+
+    let router = RouterProcess::start(cfg).await;
+    let mport = router.metrics();
+    wait_metric(mport, "fleet_router_shadow_up 1", Duration::from_secs(5)).await;
+
+    let (mut writer, mut reader) = ws_connect(&router.ws_url()).await;
+    let _abi = read_msg(&mut reader, Duration::from_secs(5)).await;
+    // Start with credit 15 so client stops right at block 15, then drop primary-1 mid-stream!
+    let req = blocks(&BlocksReq {
+        v1: true,
+        start: 1,
+        end: u32::MAX,
+        max_in_flight: 15,
+        have_positions: Vec::new(),
+        irreversible_only: false,
+        fetch_block: true,
+        fetch_traces: true,
+        fetch_deltas: true,
+        fetch_finality_data: true,
+    });
+    writer.send(Message::Binary(req.into())).await.unwrap();
+    let (part1, close1) = read_blocks(&mut reader, 15, Duration::from_secs(5)).await;
+    assert!(close1.is_none());
+    assert_eq!(part1.len(), 15);
+    assert_eq!(part1[14].this.map(|p| p.0), Some(15));
+
+    // Force transparent failover from spring-1 to spring-2, then grant 30 more credits.
+    p1.drop_sessions();
+    writer
+        .send(Message::Binary(mock_ship::client::ack(30).into()))
+        .await
+        .unwrap();
+    let (part2, close2) = read_blocks(&mut reader, 30, Duration::from_secs(5)).await;
+    assert!(close2.is_none(), "failover must be transparent: {close2:?}");
+    assert_eq!(part2.len(), 30);
+    assert_eq!(part2[0].this.map(|p| p.0), Some(16));
+    assert_eq!(part2[29].this.map(|p| p.0), Some(45));
+
+    wait_metric_ge(
+        mport,
+        "fleet_router_shadow_blocks_compared_total",
+        40.0,
+        Duration::from_secs(5),
+    )
+    .await;
+    for field in [
+        "this_block",
+        "prev_block",
+        "block",
+        "traces",
+        "deltas",
+        "finality_data",
+    ] {
+        let series = format!("fleet_router_shadow_divergences_total{{field=\"{field}\"}}");
+        assert_eq!(
+            metric_value(mport, &series).await,
+            Some(0.0),
+            "failover in tee mode must produce 0 false divergences on {field}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tee_resample_switches_to_next_live_session() {
+    const TOKEN: &str = "tee-resample-test-token-1234";
+    let (primary_ep, _primary) = start_mock(live_with_finality(1, 50)).await;
+    let (shadow_ep, _shadow) = start_mock(live_with_finality(1, 50)).await;
+
+    let mut cfg = base_config(&[server("spring-1", &primary_ep)]);
+    cfg["dashboard"] = json!({
+        "enabled": true,
+        "control_token": TOKEN
+    });
+    cfg["shadow"] = json!({
+        "enabled": true,
+        "mode": "tee",
+        "name": "antelope-node",
+        "endpoint": format!("ws://{shadow_ep}"),
+        "reconnect_ms": 200
+    });
+
+    let router = RouterProcess::start(cfg).await;
+    let mport = router.metrics();
+    wait_metric(mport, "fleet_router_shadow_up 1", Duration::from_secs(5)).await;
+
+    let req = blocks(&BlocksReq {
+        v1: true,
+        start: 1,
+        end: u32::MAX,
+        max_in_flight: 10,
+        have_positions: Vec::new(),
+        irreversible_only: false,
+        fetch_block: true,
+        fetch_traces: true,
+        fetch_deltas: true,
+        fetch_finality_data: true,
+    });
+
+    // Session 1 claims the tee.
+    let (mut w1, mut r1) = ws_connect(&router.ws_url()).await;
+    let _ = read_msg(&mut r1, Duration::from_secs(5)).await;
+    w1.send(Message::Binary(req.clone().into())).await.unwrap();
+    let (b1, _) = read_blocks(&mut r1, 10, Duration::from_secs(5)).await;
+    assert_eq!(b1.len(), 10);
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{mport}");
+    let sum1: Value = client
+        .get(format!("{base}/api/v1/shadow"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid1 = sum1["shadows"][0]["sampled_session"]
+        .as_u64()
+        .expect("session 1 sampled");
+
+    // Operator calls POST /resample -> releases session 1's claim.
+    let resp = client
+        .post(format!("{base}/api/v1/shadow/default/resample"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // Session 2 connects and sends an open-ended live request -> claims the tee!
+    let (mut w2, mut r2) = ws_connect(&router.ws_url()).await;
+    let _ = read_msg(&mut r2, Duration::from_secs(5)).await;
+    w2.send(Message::Binary(req.into())).await.unwrap();
+    let (b2, _) = read_blocks(&mut r2, 10, Duration::from_secs(5)).await;
+    assert_eq!(b2.len(), 10);
+
+    let sum2: Value = client
+        .get(format!("{base}/api/v1/shadow"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid2 = sum2["shadows"][0]["sampled_session"]
+        .as_u64()
+        .expect("session 2 sampled");
+    assert_ne!(
+        sid1, sid2,
+        "resample must switch tee ownership to session 2"
+    );
+}

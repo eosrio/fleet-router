@@ -21,9 +21,10 @@ use crate::chain_api::ChainApiCtx;
 use crate::health::ListenerHealthState;
 use crate::models::{
     build_config_db, build_state_db_with_chain_id, format_bind_addr, ProxyLimits, ResolvedChainApi,
-    ResolvedListener, ServerConfig, StaticConfig,
+    ResolvedListener, ResolvedShadow, ServerConfig, StaticConfig,
 };
 use crate::session::{handle_client, ListenerCtx};
+use crate::shadow::ShadowHandle;
 use crate::tls::{TlsAcceptorHandle, TlsConfig, DEFAULT_TLS_RELOAD_INTERVAL};
 use crate::{api, fleet::FleetHub, tasks, telemetry};
 
@@ -96,6 +97,7 @@ impl Generation {
                 state_db: state,
                 hub: Some(hub),
                 chain_api: api.clone(),
+                shadow: None,
             },
             config_db,
             order: resolved
@@ -213,12 +215,26 @@ struct Live {
     draining: Vec<Arc<Generation>>,
 }
 
+struct RunningShadow {
+    config: ResolvedShadow,
+    hub: Arc<FleetHub>,
+    handle: Arc<ShadowHandle>,
+    stop: broadcast::Sender<()>,
+}
+
+impl Drop for RunningShadow {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+    }
+}
+
 struct Engine {
     revision: u64,
     config: Option<ServerConfig>,
     source: String,
     active: Vec<Arc<Generation>>,
     draining: Vec<Arc<Generation>>,
+    shadows: HashMap<String, RunningShadow>,
     sockets: HashMap<SocketAddr, JoinHandle<()>>,
     stopping: bool,
 }
@@ -228,6 +244,7 @@ struct Prepared {
     token: Option<String>,
     active: Vec<Arc<Generation>>,
     fresh: Vec<Arc<Generation>>,
+    shadows: Vec<(String, Option<ResolvedShadow>)>,
     bindings: HashMap<SocketAddr, Binding>,
     sockets: Vec<(SocketAddr, TcpListener)>,
 }
@@ -308,6 +325,7 @@ impl Runtime {
                 source: String::new(),
                 active: Vec::new(),
                 draining: Vec::new(),
+                shadows: HashMap::new(),
                 sockets: HashMap::new(),
                 stopping: false,
             }),
@@ -375,15 +393,17 @@ impl Runtime {
             token,
             active: Vec::new(),
             fresh: Vec::new(),
+            shadows: Vec::new(),
             bindings: HashMap::new(),
             sockets: Vec::new(),
         };
-        for ((resolved, tls_config), chain) in prepared
+        for (((resolved, tls_config), chain), shadow_cfg) in prepared
             .config
             .resolved_listeners()
             .into_iter()
             .zip(prepared.config.resolved_listener_tls())
             .zip(prepared.config.resolved_chain_apis())
+            .zip(prepared.config.resolved_shadows())
         {
             let reused = engine
                 .active
@@ -439,6 +459,9 @@ impl Runtime {
                 )
                 .await?;
             }
+            prepared
+                .shadows
+                .push((generation.info.name().to_string(), shadow_cfg));
             prepared.active.push(generation);
         }
         if let Some((host, port)) = prepared.config.resolved_metrics_host_port() {
@@ -495,15 +518,61 @@ impl Runtime {
             token,
             active,
             fresh,
+            shadows,
             bindings,
             sockets,
         } = prepared;
+        let max_message_bytes = config.max_message_bytes;
+        let connect_timeout_ms = config.upstream_connect_timeout_ms();
         for generation in engine.active.drain(..) {
             if !active.iter().any(|g| Arc::ptr_eq(g, &generation)) {
                 engine.draining.push(generation);
             }
         }
         engine.active = active;
+        // Reconcile per-listener shadow comparators independently of listener Generations
+        // so hot-reloading `shadow` restarts only the comparator task without affecting sessions.
+        let mut next_shadows = HashMap::new();
+        for (generation, (listener_name, desired)) in engine.active.iter().zip(shadows) {
+            if let Some(desired) = desired {
+                let keep = engine.shadows.get(&listener_name).is_some_and(|existing| {
+                    existing.config == desired && Arc::ptr_eq(&existing.hub, &generation.ctx.hub)
+                });
+                if keep {
+                    if let Some(existing) = engine.shadows.remove(&listener_name) {
+                        next_shadows.insert(listener_name, existing);
+                    }
+                } else {
+                    let (stop, stop_rx) = broadcast::channel(4);
+                    let handle = ShadowHandle::spawn(
+                        listener_name.clone(),
+                        desired.clone(),
+                        generation.resolved.expected_chain_id,
+                        max_message_bytes,
+                        connect_timeout_ms,
+                        stop_rx,
+                    );
+                    tracing::info!(
+                        listener = %listener_name,
+                        mode = desired.mode.as_str(),
+                        primary = %desired.primary_endpoint,
+                        shadow = %desired.shadow_endpoint,
+                        "starting SHiP shadow comparator"
+                    );
+                    next_shadows.insert(
+                        listener_name,
+                        RunningShadow {
+                            config: desired,
+                            hub: generation.ctx.hub.clone(),
+                            handle,
+                            stop,
+                        },
+                    );
+                }
+            }
+        }
+        // Dropping any remaining old entries sends stop to retired/replaced shadow tasks.
+        engine.shadows = next_shadows;
         engine.revision += 1;
         engine.source = source;
         engine.config = Some(config);
@@ -603,16 +672,22 @@ impl Runtime {
         previous: &AppState,
     ) -> SharedState {
         let config = engine.config.as_ref().unwrap();
+        let listeners: Vec<ListenerContext> = engine
+            .active
+            .iter()
+            .map(|g| {
+                let mut info = g.info.clone();
+                info.health.shadow = engine.shadows.get(info.name()).map(|s| s.handle.clone());
+                info
+            })
+            .collect();
+        let health = listeners.iter().map(|l| l.health.clone()).collect();
         Arc::new(AppState {
             runtime: Arc::downgrade(self),
             config_revision: engine.revision,
-            listeners: engine.active.iter().map(|g| g.info.clone()).collect(),
+            listeners,
             draining: engine.draining.iter().map(|g| g.info.clone()).collect(),
-            health: engine
-                .active
-                .iter()
-                .map(|g| g.info.health.clone())
-                .collect(),
+            health,
             dashboard: config.dashboard.enabled,
             control_token,
             allowed_hosts: config
@@ -734,6 +809,7 @@ impl Runtime {
     pub async fn shutdown(&self) {
         let mut engine = self.engine.lock().await;
         engine.stopping = true;
+        engine.shadows.clear();
         let _ = self.shutdown.send(());
         for (_, task) in engine.sockets.drain() {
             task.abort();

@@ -28,5 +28,5 @@ mod server;
 pub use protocol::{fake_block_id, fake_block_id_seeded};
 pub use server::{
     serve_websocket, EndOfRange, Fidelity, MockShipConfig, MockShipHandle, MockShipServer,
-    Observed, StatusFault,
+    Observed, StatusFault, TamperField,
 };

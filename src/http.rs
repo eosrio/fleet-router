@@ -550,6 +550,7 @@ mod tests {
             state_db,
             hub: None,
             chain_api: None,
+            shadow: None,
         };
         Arc::new(AppState {
             runtime: Default::default(),

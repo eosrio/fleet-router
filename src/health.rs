@@ -36,6 +36,7 @@ use crate::fleet::{
     FleetHub, FleetView, HistogramSnapshot, ListenerStats, Log, MetricLabel, SessionGauge,
 };
 use crate::models::{ResolvedTopology, Role, ServerStateDb};
+use crate::shadow::{diff_fields, ShadowHandle};
 use crate::ship::{BlockPos, Range};
 
 /// Health and metrics state for a single ingress listener.
@@ -49,6 +50,9 @@ pub struct ListenerHealthState {
     pub hub: Option<Arc<FleetHub>>,
     /// The listener's chain API, when it has one.
     pub chain_api: Option<Arc<ChainApiCtx>>,
+    /// The listener's non-blocking SHiP shadow comparator, when enabled.
+    /// Deliberately ignored by `/ready`.
+    pub shadow: Option<Arc<ShadowHandle>>,
 }
 
 /// What `/ready` checks.
@@ -901,8 +905,239 @@ pub(crate) async fn render_metrics(listeners: &[ListenerHealthState]) -> String 
     render_upstream_session_series(&mut out, &snapshots);
     render_listener_series(&mut out, &fleets);
     render_chain_api_series(&mut out, listeners);
+    render_shadow_series(&mut out, listeners);
 
     out
+}
+
+/// Prometheus series for listeners with an enabled SHiP shadow comparator.
+fn render_shadow_series(out: &mut String, listeners: &[ListenerHealthState]) {
+    let entries: Vec<(Option<&str>, crate::shadow::ShadowMetricSnapshot)> = listeners
+        .iter()
+        .filter_map(|l| {
+            let shadow = l.shadow.as_ref()?;
+            Some((l.name.as_deref(), shadow.prometheus_snapshot()))
+        })
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+
+    header(
+        out,
+        "fleet_router_shadow_up",
+        "gauge",
+        "Whether the listener's shadow SHiP comparator link is connected and validated (1) or not (0).",
+    );
+    for (name, snap) in &entries {
+        out.push_str(&format!(
+            "fleet_router_shadow_up{} {}\n",
+            listener_labels(*name, ""),
+            u8::from(snap.up)
+        ));
+    }
+
+    header(
+        out,
+        "fleet_router_shadow_blocks_compared_total",
+        "counter",
+        "Finalized blocks compared between primary and shadow SHiP endpoints.",
+    );
+    for (name, snap) in &entries {
+        out.push_str(&format!(
+            "fleet_router_shadow_blocks_compared_total{} {}\n",
+            listener_labels(*name, ""),
+            snap.stats.blocks_compared
+        ));
+    }
+
+    header(
+        out,
+        "fleet_router_shadow_divergences_total",
+        "counter",
+        "Divergent finalized blocks observed by the shadow comparator, by SHiP field.",
+    );
+    for (name, snap) in &entries {
+        for field in diff_fields() {
+            let count = snap
+                .stats
+                .field_divergence_counts
+                .get(field)
+                .copied()
+                .unwrap_or(0);
+            let extra = format!("field=\"{field}\"");
+            out.push_str(&format!(
+                "fleet_router_shadow_divergences_total{} {count}\n",
+                listener_labels(*name, &extra)
+            ));
+        }
+    }
+
+    header(
+        out,
+        "fleet_router_shadow_last_divergence_block",
+        "gauge",
+        "Block number of the most recent divergence observed by the shadow comparator (0 if none).",
+    );
+    for (name, snap) in &entries {
+        out.push_str(&format!(
+            "fleet_router_shadow_last_divergence_block{} {}\n",
+            listener_labels(*name, ""),
+            snap.stats.last_divergence_block.unwrap_or(0)
+        ));
+    }
+
+    header(
+        out,
+        "fleet_router_shadow_dropped_total",
+        "counter",
+        "Primary frames dropped before reaching the shadow comparator due to queue or byte-budget backpressure.",
+    );
+    for (name, snap) in &entries {
+        for (reason, count) in [
+            ("queue_full", snap.dropped_queue_full),
+            ("byte_budget", snap.dropped_byte_budget),
+        ] {
+            let extra = format!("reason=\"{reason}\"");
+            out.push_str(&format!(
+                "fleet_router_shadow_dropped_total{} {count}\n",
+                listener_labels(*name, &extra)
+            ));
+        }
+    }
+
+    header(
+        out,
+        "fleet_router_shadow_evicted_total",
+        "counter",
+        "Pending unmatched blocks evicted oldest-first from the shadow comparator buffer, by side.",
+    );
+    for (name, snap) in &entries {
+        for (side, count) in [
+            ("primary", snap.stats.evicted_primary),
+            ("shadow", snap.stats.evicted_shadow),
+        ] {
+            let extra = format!("side=\"{side}\"");
+            out.push_str(&format!(
+                "fleet_router_shadow_evicted_total{} {count}\n",
+                listener_labels(*name, &extra)
+            ));
+        }
+    }
+
+    header(
+        out,
+        "fleet_router_shadow_rewinds_total",
+        "counter",
+        "Fork or reconnect stream rewinds observed by the shadow comparator, by side.",
+    );
+    for (name, snap) in &entries {
+        for (side, count) in [
+            ("primary", snap.stats.rewinds_primary),
+            ("shadow", snap.stats.rewinds_shadow),
+        ] {
+            let extra = format!("side=\"{side}\"");
+            out.push_str(&format!(
+                "fleet_router_shadow_rewinds_total{} {count}\n",
+                listener_labels(*name, &extra)
+            ));
+        }
+    }
+
+    header(
+        out,
+        "fleet_router_shadow_skipped_total",
+        "counter",
+        "Incoming frames skipped by the shadow comparator without comparison, by reason.",
+    );
+    for (name, snap) in &entries {
+        for (reason, count) in [
+            ("no_this_block", snap.stats.skipped_no_this_block),
+            ("decode_error", snap.stats.skipped_decode_error),
+            ("already_finalized", snap.stats.skipped_already_finalized),
+        ] {
+            let extra = format!("reason=\"{reason}\"");
+            out.push_str(&format!(
+                "fleet_router_shadow_skipped_total{} {count}\n",
+                listener_labels(*name, &extra)
+            ));
+        }
+    }
+
+    header(
+        out,
+        "fleet_router_shadow_lag_blocks",
+        "gauge",
+        "Primary head block minus shadow head block as observed by the shadow comparator.",
+    );
+    for (name, snap) in &entries {
+        let lag = i64::from(snap.stats.head_primary) - i64::from(snap.stats.head_shadow);
+        out.push_str(&format!(
+            "fleet_router_shadow_lag_blocks{} {lag}\n",
+            listener_labels(*name, "")
+        ));
+    }
+
+    header(
+        out,
+        "fleet_router_shadow_head_block",
+        "gauge",
+        "Latest head block number reported to the shadow comparator, by side.",
+    );
+    for (name, snap) in &entries {
+        for (side, head) in [
+            ("primary", snap.stats.head_primary),
+            ("shadow", snap.stats.head_shadow),
+        ] {
+            let extra = format!("side=\"{side}\"");
+            out.push_str(&format!(
+                "fleet_router_shadow_head_block{} {head}\n",
+                listener_labels(*name, &extra)
+            ));
+        }
+    }
+
+    header(
+        out,
+        "fleet_router_shadow_frame_latency_seconds",
+        "histogram",
+        "Inter-frame arrival interval observed by the shadow comparator, by side.",
+    );
+    for (name, snap) in &entries {
+        histogram_lines(
+            out,
+            "fleet_router_shadow_frame_latency_seconds",
+            *name,
+            "side=\"primary\"",
+            &snap.frame_latency_primary,
+        );
+        histogram_lines(
+            out,
+            "fleet_router_shadow_frame_latency_seconds",
+            *name,
+            "side=\"shadow\"",
+            &snap.frame_latency_shadow,
+        );
+    }
+
+    header(
+        out,
+        "fleet_router_shadow_bytes_total",
+        "counter",
+        "Total SHiP frame bytes received by the shadow comparator, by side.",
+    );
+    for (name, snap) in &entries {
+        for (side, bytes) in [
+            ("primary", snap.bytes_primary),
+            ("shadow", snap.bytes_shadow),
+        ] {
+            let extra = format!("side=\"{side}\"");
+            out.push_str(&format!(
+                "fleet_router_shadow_bytes_total{} {bytes}\n",
+                listener_labels(*name, &extra)
+            ));
+        }
+    }
 }
 
 fn header(out: &mut String, name: &str, kind: &str, help: &str) {
@@ -1721,6 +1956,7 @@ mod tests {
             state_db: db.clone(),
             hub: None,
             chain_api: None,
+            shadow: None,
         }];
 
         let (status, _, body) = evaluate_overall_readiness(&listeners).await;
@@ -1774,12 +2010,14 @@ mod tests {
                 state_db: db_eos.clone(),
                 hub: None,
                 chain_api: None,
+                shadow: None,
             },
             ListenerHealthState {
                 name: Some("wax".to_string()),
                 state_db: db_wax.clone(),
                 hub: None,
                 chain_api: None,
+                shadow: None,
             },
         ];
 
@@ -1864,12 +2102,14 @@ mod tests {
                 state_db: legacy,
                 hub: None,
                 chain_api: None,
+                shadow: None,
             },
             ListenerHealthState {
                 name: Some("wax\"main".to_string()),
                 state_db: named,
                 hub: None,
                 chain_api: None,
+                shadow: None,
             },
         ];
         let metrics = render_metrics(&listeners).await;
@@ -1955,12 +2195,14 @@ mod tests {
                 state_db: legacy,
                 hub: None,
                 chain_api: None,
+                shadow: None,
             },
             ListenerHealthState {
                 name: Some("wax".to_string()),
                 state_db: named,
                 hub: None,
                 chain_api: None,
+                shadow: None,
             },
         ];
         let metrics = render_metrics(&listeners).await;
@@ -2096,6 +2338,7 @@ mod tests {
             state_db: db,
             hub: None,
             chain_api: None,
+            shadow: None,
         }];
         let metrics = render_metrics(&listeners).await;
         {
@@ -2189,6 +2432,7 @@ mod tests {
                 state_db: db.clone(),
                 hub: None,
                 chain_api: None,
+                shadow: None,
             }]
         };
 
@@ -2316,6 +2560,7 @@ mod tests {
                 state_db: db,
                 hub: Some(hub),
                 chain_api: None,
+                shadow: None,
             }
         }
 
@@ -3001,6 +3246,7 @@ mod tests {
                 state_db: db,
                 hub: Some(hub),
                 chain_api,
+                shadow: None,
             }
         }
 

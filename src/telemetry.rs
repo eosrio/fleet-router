@@ -56,6 +56,9 @@ pub enum EventKind {
     SessionFailover,
     SessionFailed,
     Control,
+    ShadowUp,
+    ShadowDown,
+    ShadowDivergence,
 }
 
 /// One entry in the dashboard event log.

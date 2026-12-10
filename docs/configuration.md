@@ -388,3 +388,26 @@ To expose several ingress ports for different chains, each backed by its own red
   ]
 }
 ```
+
+## Shadow comparator (`shadow`)
+
+An optional `shadow` block on the top-level config (single-listener mode) or on an entry of `listeners` compares a reference primary SHiP endpoint against a candidate shadow SHiP endpoint (for example, validating a candidate `antelope-node` against a live Spring `nodeos`) without routing production clients to the shadow or affecting `/ready`. See `example.shadow.config.json`.
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `enabled` | `false` | Absent or `false` disables the comparator. |
+| `mode` | `"probe"` | `"probe"` opens dedicated comparator links; `"tee"` taps one sampled production live session via non-blocking `try_send`. |
+| `primary` | first enabled live SHiP server | Name or endpoint of an enabled live server in the same listener. |
+| `name` | `"shadow"` | Display label for the candidate endpoint. |
+| `endpoint` | *(required when enabled)* | `host:port`, `ws://`, or `wss://`. Must not duplicate any entry in `servers`. |
+| `start_block` | `null` | Probe mode only; `null` starts from the primary's LIB at connect. |
+| `irreversible_only` | `true` | Probe mode only; forced to `false` in `"tee"` mode. |
+| `fetch` | all `true` | `{ "block", "traces", "deltas", "finality_data" }` request flags for probe mode. |
+| `fields` | all 6 fields | Subset of `["this_block", "prev_block", "block", "traces", "deltas", "finality_data"]`. |
+| `queue_frames` | `256` | Bounded primary-to-comparator channel capacity (`>= 1`). |
+| `queue_bytes` | `268435456` | Byte budget across queued/pending frames (`>= max_message_bytes`). |
+| `max_pending_blocks` | `4096` | Max pending unmatched blocks per side before oldest-first eviction (`>= 16`). |
+| `report_divergences` | `1000` | Ring buffer capacity for detailed divergences in `/api/v1/shadow/{listener}/report`. |
+| `reconnect_ms` | `3000` | Base jittered reconnect backoff in milliseconds (`> 0`). |
+
+Hot-reloading `shadow` restarts only the comparator task; active client sessions stay connected.

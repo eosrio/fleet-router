@@ -1,0 +1,47 @@
+{
+  "listen_address": "0.0.0.0",
+  "listen_port": 17000,
+  "upstream_reconnect_ms": 3000,
+  "upstream_monitoring_ms": 5000,
+  "upstream_status_ms": 2000,
+  "metrics_address": "127.0.0.1",
+  "metrics_port": 9100,
+  "dashboard": {
+    "enabled": true
+  },
+  "servers": [
+    {
+      "name": "spring-1",
+      "endpoint": "127.0.0.1:18080",
+      "enabled": true
+    }
+  ],
+  "shadow": {
+    "enabled": true,
+    "mode": "probe",
+    "primary": "spring-1",
+    "name": "antelope-node",
+    "endpoint": "ws://127.0.0.1:28080",
+    "start_block": null,
+    "irreversible_only": true,
+    "fetch": {
+      "block": true,
+      "traces": true,
+      "deltas": true,
+      "finality_data": true
+    },
+    "fields": [
+      "this_block",
+      "prev_block",
+      "block",
+      "traces",
+      "deltas",
+      "finality_data"
+    ],
+    "queue_frames": 256,
+    "queue_bytes": 268435456,
+    "max_pending_blocks": 4096,
+    "report_divergences": 1000,
+    "reconnect_ms": 3000
+  }
+}

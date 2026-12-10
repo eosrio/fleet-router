@@ -19,9 +19,7 @@ use tungstenite::protocol::WebSocketConfig;
 use crate::abi::{accept_upstream_abi, AbiEntry};
 use crate::fleet::FleetHub;
 use crate::models::{Role, Server, ServerState, ServerStateDb, StaticConfig};
-use crate::ship::BlockPos;
-use crate::zcd;
-use crate::zcd::ZCDValues;
+use crate::ship::wire;
 
 /// Number of consecutive monitoring intervals without chain-state advancement
 /// before an upstream is flagged stale (and deprioritized for routing).
@@ -689,48 +687,26 @@ pub(crate) async fn apply_status_update(
     bin_msg: &[u8],
     server_state_db: &ServerStateDb,
     server: &Server,
-) -> Result<Option<u8>, zcd::ZcdError> {
-    let result_message = zcd::deserialize_result(bin_msg);
-    let variant = match result_message.get("variant")? {
-        Some(ZCDValues::U8(variant)) => variant,
-        _ => return Ok(None),
+) -> Result<Option<u8>, wire::DecodeError> {
+    let Some(&variant) = bin_msg.first() else {
+        return Ok(None);
     };
-    let Some(ZCDValues::Bytes(bytes)) = result_message.get("data")? else {
-        return Err(zcd::ZcdError::MissingField);
-    };
-    let result = match variant {
-        0 => zcd::deserialize_status_result(&bytes)?,
-        3 => zcd::deserialize_status_result_v1(&bytes)?,
-        _ => return Ok(None),
-    };
-    let head_block_num = require_u32(&result, "head_block_num")?;
+    if variant != 0 && variant != 3 {
+        return Ok(None);
+    }
+    let status = wire::decode_status(bin_msg)?;
+    let head_block_num = status.head.num;
     if head_block_num == 0 {
         return Ok(Some(variant));
     }
-    let head = BlockPos {
-        num: head_block_num,
-        id: require_id(&result, "head_block_id")?,
-    };
-    let lib = BlockPos {
-        num: require_u32(&result, "last_irreversible_block_num")?,
-        id: require_id(&result, "last_irreversible_block_id")?,
-    };
-    let trace_begin = require_u32(&result, "trace_begin_block")?;
-    let trace_end = require_u32(&result, "trace_end_block")?;
-    let chain_begin = require_u32(&result, "chain_state_begin_block")?;
-    let chain_end = require_u32(&result, "chain_state_end_block")?;
-    let finality = if variant == 3 {
-        Some((
-            require_u32(&result, "finality_data_begin_block")?,
-            require_u32(&result, "finality_data_end_block")?,
-        ))
-    } else {
-        None
-    };
-    let reported_chain_id = match result.get("chain_id")? {
-        Some(ZCDValues::Checksum256(bytes)) => Some(bytes),
-        _ => None,
-    };
+    let head = status.head;
+    let lib = status.lib;
+    let trace_begin = status.trace.begin;
+    let trace_end = status.trace.end;
+    let chain_begin = status.chain_state.begin;
+    let chain_end = status.chain_state.end;
+    let finality = status.finality.map(|r| (r.begin, r.end));
+    let reported_chain_id = status.chain_id;
 
     let now = std::time::Instant::now();
     let mut db = server_state_db.lock().await;
@@ -931,36 +907,14 @@ pub(crate) fn hex_32(bytes: &[u8; 32]) -> String {
     s
 }
 
-fn require_u32(result: &zcd::ZCD<'_>, field: &'static str) -> Result<u32, zcd::ZcdError> {
-    match result.get(field)? {
-        Some(ZCDValues::U32(value)) => Ok(value),
-        _ => Err(zcd::ZcdError::Truncated {
-            field,
-            expected: 4,
-            remaining: 0,
-        }),
-    }
-}
-
-fn require_id(result: &zcd::ZCD<'_>, field: &'static str) -> Result<[u8; 32], zcd::ZcdError> {
-    match result.get(field)? {
-        Some(ZCDValues::Checksum256(value)) => Ok(value),
-        _ => Err(zcd::ZcdError::Truncated {
-            field,
-            expected: 32,
-            remaining: 0,
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use tokio_tungstenite::tungstenite::Message;
 
     use super::{apply_status_update, handle_monitoring_msg, Inbound};
     use crate::models::{build_state_db, Role, Server};
+    use crate::ship::wire::DecodeError;
     use crate::ship::{BlockPos, Range};
-    use crate::zcd::ZcdError;
 
     fn fixture() -> (Server, crate::models::ServerStateDb) {
         let server = Server {
@@ -1114,14 +1068,7 @@ mod tests {
         let err = apply_status_update(&[0], &db, &server)
             .await
             .expect_err("truncated");
-        assert_eq!(
-            err,
-            ZcdError::Truncated {
-                field: "head_block_num",
-                expected: 4,
-                remaining: 0,
-            }
-        );
+        assert_eq!(err, DecodeError::Truncated);
         let guard = db.lock().await;
         let state = guard.get(&server.endpoint).expect("state");
         assert!(!state.online);
@@ -1135,14 +1082,7 @@ mod tests {
         let err = apply_status_update(&[0, 1, 2, 3], &db, &server)
             .await
             .expect_err("malformed");
-        assert_eq!(
-            err,
-            ZcdError::Malformed {
-                field: "head_block_num",
-                expected: 4,
-                actual: 3,
-            }
-        );
+        assert_eq!(err, DecodeError::Truncated);
         let guard = db.lock().await;
         let state = guard.get(&server.endpoint).expect("state");
         assert!(!state.online);
@@ -1231,14 +1171,7 @@ mod tests {
         let err = apply_status_update(&status_message_v1(&status_body()), &db, &server)
             .await
             .expect_err("truncated v1");
-        assert_eq!(
-            err,
-            ZcdError::Truncated {
-                field: "finality_data_begin_block",
-                expected: 4,
-                remaining: 0,
-            }
-        );
+        assert_eq!(err, DecodeError::Truncated);
         let inbound = handle_monitoring_msg(
             Message::Binary(status_message_v1(&status_body()).into()),
             &mut None,

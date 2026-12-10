@@ -373,12 +373,9 @@ fn serve_blocks(config: &MockShipConfig, start_block_num: u32, fetch_finality_da
             config.finality_data_begin_block, config.finality_data_end_block
         );
     }
-    if config.trace_end_block > 0
-        && (start_block_num < config.trace_begin_block || start_block_num >= config.trace_end_block)
-    {
-        return false;
-    }
-    true
+    !(config.trace_end_block > 0
+        && (start_block_num < config.trace_begin_block
+            || start_block_num >= config.trace_end_block))
 }
 
 /// State every session of one server shares.
